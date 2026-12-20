@@ -47,7 +47,7 @@ unsigned long long g_guard_reads=0;
 unsigned g_cur=0; bool g_valid=false; unsigned g_since_capture=0; unsigned g_last_kind=0; unsigned g_cadence=3u;
 unsigned long long g_captures=0,g_composes=0,g_mv_ops=0,g_mv_composes=0;
 float g_depth_tol=0.051f, g_colour_tol=0.25f, g_steady=0.0f;
-constexpr UINT kSrv=8, kUav=6, kSlots=kSrv+kUav;
+constexpr UINT kSrv=9, kUav=6, kSlots=kSrv+kUav;
 
 struct consts_t {
     unsigned w,h,mw,mh;
@@ -157,31 +157,35 @@ Warped WarpEdit(int2 p, float2 uv, float2 q, float curD, float yLo, float yHi, b
   r.movedTrust = 0.0;
   if (gHistory == 0) return r;
   bool onScreen = all(q >= 0.0) && all(q <= 1.0);
-  if (!onScreen) return r;
 
-  float2 hp = q * float2(gW, gH) - 0.5;
-  int2 h0 = int2(floor(hp));
-  float2 hf = hp - floor(hp);
-  float3 sum = float3(0.0, 0.0, 0.0);
-  float wsum = 0.0;
-  [unroll] for (int k = 0; k < 4; ++k)
+  float3 own = float3(0.0, 0.0, 0.0);
+  float trust = 0.0;
+  if (onScreen)
   {
-    int2 o = int2(k & 1, k >> 1);
-    int2 t = ClampPx(h0 + o);
-    float wb = (o.x ? hf.x : 1.0 - hf.x) * (o.y ? hf.y : 1.0 - hf.y);
-    float2 g = gPrevGuide.Load(int3(t, 0)).rg;
-    float4 he = fromShown ? gPrevShown.Load(int3(t, 0)) : gPrevEditOrNeural.Load(int3(t, 0));
-    float wd = gDepthValid != 0
-        ? saturate((2.0 * gDepthTol - RelDepth(g.x, curD)) / max(gDepthTol, 1e-5)) : 1.0;
-    float outside = Outside(g.y, yLo, yHi);
-    float wc = saturate((gColourTol - outside) / max(0.5 * gColourTol, 1e-4));
-    float w = wb * wd * wc * saturate(he.a);
-    sum += he.rgb * w;
-    wsum += w;
+    float2 hp = q * float2(gW, gH) - 0.5;
+    int2 h0 = int2(floor(hp));
+    float2 hf = hp - floor(hp);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+      int2 o = int2(k & 1, k >> 1);
+      int2 t = ClampPx(h0 + o);
+      float wb = (o.x ? hf.x : 1.0 - hf.x) * (o.y ? hf.y : 1.0 - hf.y);
+      float2 g = gPrevGuide.Load(int3(t, 0)).rg;
+      float4 he = fromShown ? gPrevShown.Load(int3(t, 0)) : gPrevEditOrNeural.Load(int3(t, 0));
+      float wd = gDepthValid != 0
+          ? saturate((2.0 * gDepthTol - RelDepth(g.x, curD)) / max(gDepthTol, 1e-5)) : 1.0;
+      float outside = Outside(g.y, yLo, yHi);
+      float wc = saturate((gColourTol - outside) / max(0.5 * gColourTol, 1e-4));
+      float w = wb * wd * wc * saturate(he.a);
+      sum += he.rgb * w;
+      wsum += w;
+    }
+    trust = saturate(wsum);
+    own = wsum > 1e-4 ? sum / wsum : float3(0.0, 0.0, 0.0);
+    own = clamp(own, -65504.0, 65504.0);
   }
-  float trust = saturate(wsum);
-  float3 own = wsum > 1e-4 ? sum / wsum : float3(0.0, 0.0, 0.0);
-  own = clamp(own, -65504.0, 65504.0);
 
   float3 norm = own;
   float totalTrust = trust;
@@ -335,35 +339,63 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID)
         // answer tells how much of this picture had detail to move.
         Warped ps = WarpEdit(p, uv, q, curD, yLo, yHi, true);
         movedTrust = ps.movedTrust;
-        float a = saturate(gSpreadAmount) * ps.trust;
-        if (a > 1e-4)
+        if (ps.trust <= 1e-4)
         {
-          dispEff = lerp(dispEff, ps.norm * ps.trust, a);
-          shownTrust = lerp(newTrust, ps.trust, a);
+          // No trackable/fillable history here (typically a screen-edge pixel
+          // whose MV leaves the frame). Reuse frames can only show base at this
+          // pixel, so gate the fresh edit too instead of injecting an isolated
+          // full-NR spike that alternates with base on the next frames.
+          dispEff = float3(0.0, 0.0, 0.0);
+          shownTrust = 0.0;
         }
-        else if (gF0 > 0.0 && ps.trust > 1e-4)
+        else
         {
-          // F5 Steady (full frames): pull the fresh answer toward the moved
-          // previous detail, with a one-8-bit-step dead zone, so full and
-          // reused frames differ less and the picture does not pump.
-          float amount = saturate(gF0) * ps.trust;
-          float3 estimate = ps.norm * ps.trust;
-          float dead = saturate(gF1);
-          float3 apart = dead > 0.0
-              ? smoothstep(dead, 2.0 * dead, abs(estimate - dispEff)) : float3(1.0, 1.0, 1.0);
-          float3 pull = lerp(float3(ps.trust, ps.trust, ps.trust), float3(amount, amount, amount), apart);
-          dispEff = lerp(dispEff, estimate, pull);
-          steadyOn = true;
+          const float cov = ps.trust;
+          float a = saturate(gSpreadAmount) * cov;
+          if (a > 1e-4)
+          {
+            dispEff = lerp(dispEff * cov, ps.norm * cov, a);
+            shownTrust = cov * lerp(newTrust, cov, a);
+          }
+          else if (gF0 > 0.0)
+          {
+            // F5 Steady (full frames): pull the fresh answer toward the moved
+            // previous detail, with a one-8-bit-step dead zone, so full and
+            // reused frames differ less and the picture does not pump.
+            float amount = saturate(gF0) * cov;
+            float3 estimate = ps.norm * cov;
+            float dead = saturate(gF1);
+            float3 apart = dead > 0.0
+                ? smoothstep(dead, 2.0 * dead, abs(estimate - dispEff)) : float3(1.0, 1.0, 1.0);
+            float3 pull = lerp(float3(cov, cov, cov), float3(amount, amount, amount), apart);
+            dispEff = lerp(dispEff * cov, estimate, pull);
+            shownTrust = cov * newTrust;
+            steadyOn = true;
+          }
+          else
+          {
+            dispEff *= cov;
+            shownTrust *= cov;
+          }
         }
       }
       else if (gSpreadAmount > 0.0)
       {
         Warped ps = WarpEdit(p, uv, q, curD, yLo, yHi, true);
-        float a = saturate(gSpreadAmount) * ps.trust;
-        if (a > 1e-4)
+        const float cov = ps.trust;
+        if (cov <= 1e-4)
         {
-          dispEff = lerp(dispEff, ps.norm * ps.trust, a);
-          shownTrust = lerp(newTrust, ps.trust, a);
+          // Match the launch frame's history-availability gate so an edge
+          // pixel that cannot be carried or filled shows base consistently on
+          // both full and reuse frames (no full-NR vs base alternation).
+          dispEff = float3(0.0, 0.0, 0.0);
+          shownTrust = 0.0;
+        }
+        else
+        {
+          float a = saturate(gSpreadAmount) * cov;
+          dispEff = lerp(dispEff * cov, ps.norm * cov, a);
+          shownTrust = cov * lerp(newTrust, cov, a);
         }
       }
     }
@@ -397,10 +429,10 @@ const char kPrismShader[] = R"SHADER(cbuffer C : register(b0)
   uint gW, gH, gMW, gMH;
   uint gDW, gDH, gHistory, gDepthValid;
   float gMvX, gMvY, gDepthTol, gColourTol;
-  uint gDepthInv, gMode, gHaveShown, gPad0;
+  uint gDepthInv, gMode, gHaveShown, gPad0; // gPad0: flow-confidence texture valid
   float gBlend, gSteadyW, gSteadyBand, gUnused;
 };
-// Mode: 0 launch (carry old landed for display, save new landed, reset in-flight warp),
+// Mode: 0 launch (spread fresh landed into carried edit, save new landed, reset in-flight warp),
 //       1 landing (in-flight warp becomes landed warp, blend the landed edit),
 //       2 carry (follow carry + landed warp).
 Texture2D<float4> gBase : register(t0);
@@ -411,6 +443,7 @@ Texture2D<float4> gDepth : register(t4);
 Texture2D<float4> gWarp : register(t5);    // last frame's in-flight warp (xy offset, z depth, w valid)
 Texture2D<float4> gWarpL : register(t6);   // last frame's warp to the landed launch frame
 Texture2D<float4> gNeural : register(t7);  // launch only
+Texture2D<float> gFlowConf : register(t8); // /8 flow confidence, 0..1
 RWTexture2D<float4> gOut : register(u0);
 RWTexture2D<float4> gOutCarry : register(u1);
 RWTexture2D<float4> gOutWarp : register(u2);
@@ -472,6 +505,20 @@ float2 MotionUv(float2 uv)
   }
   return mv * float2(gMvX, gMvY) / float2(gW, gH);
 }
+float FlowConfAt(int2 p)
+{
+  if (gPad0 == 0u) return 1.0;
+  const int2 cd = max(int2((int)gW / 8, (int)gH / 8), int2(16, 16));
+  const float2 f = (float2(p) + 0.5) * 0.125 - 0.5;
+  const int2 b = int2(floor(f));
+  const float2 a = saturate(f - float2(b));
+  const int2 last = cd - int2(1, 1);
+  const float c00 = gFlowConf.Load(int3(clamp(b, int2(0, 0), last), 0)).r;
+  const float c10 = gFlowConf.Load(int3(clamp(b + int2(1, 0), int2(0, 0), last), 0)).r;
+  const float c01 = gFlowConf.Load(int3(clamp(b + int2(0, 1), int2(0, 0), last), 0)).r;
+  const float c11 = gFlowConf.Load(int3(clamp(b + int2(1, 1), int2(0, 0), last), 0)).r;
+  return lerp(lerp(c00, c10, a.x), lerp(c01, c11, a.x), a.y);
+}
 float StoredDepth(float a) { return a >= 0.0 ? a : -1.0 - a; }
 
 // Landed edit reached through a warp: 4 bilinear taps, each admitted where the
@@ -515,6 +562,12 @@ void main(uint3 id : SV_DispatchThreadID)
   const float2 mvUv = MotionUv(uv);
   const float2 mvPx = mvUv * float2(gW, gH);
   const float tol = gDepthTol * max(abs(curD), 1e-4);
+  // Optical-flow reliability drives how much fresh detail is admitted per frame.
+  // High confidence: F5 Spread (uniform per-frame alpha across the whole cadence).
+  // Low confidence/occlusion: admit more of the fresh edit, never trail the failed warp.
+  const float flowConf = FlowConfAt(p);
+  const float flowTrust = smoothstep(0.05, 0.45, flowConf);
+  const float alpha = lerp(saturate(gBlend + 0.30), saturate(gBlend), flowTrust);
 
   float3 e = float3(0.0, 0.0, 0.0);
   float4 warp = float4(0.0, 0.0, curD, 0.0);
@@ -548,7 +601,7 @@ void main(uint3 id : SV_DispatchThreadID)
       }
     }
     const bool inside = all(pos >= -0.5) && all(pos <= float2(last) + 0.5);
-    reached = inside && wsum > 1e-3;
+    reached = inside && wsum > 1e-3 && flowTrust > 0.01;
     e = reached ? e / wsum : float3(0.0, 0.0, 0.0);
     warp = (inside && qsum > 1e-3) ? float4(q.xy / qsum - float2(p), q.z / qsum, 1.0)
                                    : float4(0.0, 0.0, curD, 0.0);
@@ -559,11 +612,14 @@ void main(uint3 id : SV_DispatchThreadID)
   // On a landing frame the in-flight warp becomes the landed warp.
   if (gMode == 1u) warpL = warp;
 
-  // Every frame: sample the landed edit through warpL and blend it with the
-  // carried edit using Stability (Blend = 1 - Stability).
+  // On landing/carry frames sample the landed edit through warpL and admit it
+  // with the same per-frame spread alpha. A launch frame does not re-anchor the
+  // old landed edit: it spreads the freshly computed landed edit instead, so the
+  // whole cadence cycle moves toward the new answer in equal steps (no 70% pop
+  // on the landing frame and no sawtooth back to the old landed value).
   float3 n = float3(0.0, 0.0, 0.0);
   bool haveLanded = false;
-  if (gHaveShown != 0u)
+  if (gMode != 0u && gHaveShown != 0u)
   {
     if (SampleLanded(p, warpL, base, n)) haveLanded = true;
     else
@@ -596,9 +652,9 @@ void main(uint3 id : SV_DispatchThreadID)
       }
     }
   }
-  if (haveLanded)
+  if (gMode != 0u && haveLanded)
   {
-    if (reached) e = lerp(e, n, saturate(gBlend));
+    if (reached) e = lerp(e, n, alpha);
     else { e = n; reached = true; }
   }
 
@@ -672,10 +728,15 @@ void main(uint3 id : SV_DispatchThreadID)
       if (inside && ws >= 0.5)
       {
         const float band = gSteadyBand + 0.15 * abs(Luma(ne));
-        ne += clamp(h / max(ws, 1e-4) - ne, -band, band) * (gSteadyW * ws);
+        ne += clamp(h / max(ws, 1e-4) - ne, -band, band) * (gSteadyW * flowTrust * ws);
       }
     }
     gOutLanded[p] = float4(ne, curD);
+    // F5 Spread on the full-NR frame: show only this frame's share of the
+    // fresh edit, then let landing/carry frames add the same share each.
+    const float launchAlpha = (gHistory == 0u) ? 1.0 : alpha;
+    e = reached ? lerp(e, ne, launchAlpha) : ne;
+    reached = true;
   }
 
   // A zero edit over the current base is still a valid carried state: keep its
@@ -694,8 +755,8 @@ void main(uint3 id : SV_DispatchThreadID)
 // Optical flow for the Prism reuse path (LumeniteFX Flow port, GPU1 compute):
 // 1/8 luma -> /16 /32 /64 /128 box pyramid; coarse /128 ZMSAD seed search; per level
 // upscale (10-candidate ZMSAD tournament + Lucas-Kanade subpixel) + bilateral median;
-// confidence + two a-trous passes; final bilinear upsample to /4 for Prism.
-// Vectors are full-resolution pixels current->previous.
+// LumeniteFX flow port, final field at full output resolution so Prism does not
+// sample a nearest /4 bilinear-upsampled grid (removes 4-px subpixel snap).
 const char kFlowLumaShader[] = R"SHADER(cbuffer C : register(b0)
 {
   uint gW, gH, gMW, gMH;
@@ -793,7 +854,7 @@ void main(uint3 id : SV_DispatchThreadID)
   if (gHistory == 0u) { gOut[ip] = float2(0.0, 0.0); return; }
   float2 dimsf = float2(gMW, gMH);
   float2 uv = (float2(ip) + 0.5) / dimsf;
-  int pw = max(1, (int)gW / 4), ph = max(1, (int)gH / 4);
+  int pw = max(1, (int)gW), ph = max(1, (int)gH);
   int2 pp = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - int2(1, 1));
   float2 prevFull = gPrevFlow.Load(int3(pp, 0)).xy;
   float2 cell = float2(gW, gH) / dimsf;
@@ -991,7 +1052,7 @@ void main(uint3 id : SV_DispatchThreadID)
   cand[6] = gCoarse.Load(int3(clamp(c0 + int2( 1, -1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
   cand[7] = gCoarse.Load(int3(clamp(c0 + int2(-1,  1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
   cand[8] = gCoarse.Load(int3(clamp(c0 + int2( 1,  1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
-  int pw = max(1, (int)gW / 4), ph = max(1, (int)gH / 4);
+  int pw = max(1, (int)gW), ph = max(1, (int)gH);
   int2 pp = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - int2(1, 1));
   cand[9] = gPrevFlow.Load(int3(pp, 0)).xy;
   float2 cell = float2(gW, gH) / float2(gMW, gMH);
@@ -1109,7 +1170,18 @@ void main(uint3 id : SV_DispatchThreadID)
   float spatialThreshold = magPx * 0.5 + 1.0;
   float spatialConf = saturate(1.0 - spatialDiff / (spatialThreshold + 1e-5));
   float lengthConf = (magPx <= 1.0) ? 1.0 : 1.0 / (magPx * 0.05 + 1.0);
-  float currentConf = spatialConf * lengthConf * patternConf;
+  // Photometric confidence: the predicted previous luma must actually match.
+  // Pattern variance alone admits wrong matches on motion boundaries/occlusion.
+  float2 fp = prevUV * float2(dims) - 0.5;
+  int2 fb = int2(floor(fp));
+  float2 fw = saturate(fp - float2(fb));
+  float p00 = gPrevLuma.Load(int3(clamp(fb, int2(0, 0), last), 0)).r;
+  float p10 = gPrevLuma.Load(int3(clamp(fb + int2(1, 0), int2(0, 0), last), 0)).r;
+  float p01 = gPrevLuma.Load(int3(clamp(fb + int2(0, 1), int2(0, 0), last), 0)).r;
+  float p11 = gPrevLuma.Load(int3(clamp(fb + int2(1, 1), int2(0, 0), last), 0)).r;
+  float prevAt = lerp(lerp(p00, p10, fw.x), lerp(p01, p11, fw.x), fw.y);
+  float photoConf = saturate(1.0 - abs(sumX / 5.0 - prevAt) * 2.5);
+  float currentConf = spatialConf * lengthConf * patternConf * photoConf;
   float historyConf = gPrevConf.Load(int3(pip, 0)).r;
   float alpha = (currentConf < historyConf - 0.05) ? 0.5 : 0.1;
   gOut[ip] = lerp(historyConf, currentConf, alpha);
@@ -1596,7 +1668,7 @@ bool build_objects(){
     g_fl_lw[2]=std::max(1u,fw/4u); g_fl_lh[2]=std::max(1u,fh/4u);
     g_fl_lw[1]=std::max(1u,fw/8u); g_fl_lh[1]=std::max(1u,fh/8u);
     g_fl_lw[0]=std::max(1u,fw/16u); g_fl_lh[0]=std::max(1u,fh/16u);
-    g_ow=fw*2u; g_oh=fh*2u;
+    g_ow=g_w; g_oh=g_h;
     for(int i=0;i<2;++i) for(int j=0;j<kFL;++j) g_st_luma[i][j]=0;
     for(int j=0;j<kFL;++j){ g_st_raw[j]=0; g_st_filt[j]=0; }
     g_st_atmp=g_st_fin8=0; g_st_conf[0]=g_st_conf[1]=g_st_out[0]=g_st_out[1]=0;
@@ -1631,6 +1703,15 @@ bool build_objects(){
     hr=g_dev->CreateDescriptorHeap(&fhd,IID_PPV_ARGS(&g_fl_heap));
     if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] FLOW HEAP failed 0x%08X.",(unsigned)hr); mgpu::diag::error(l); return false; }
     return true;
+}
+float spread_alpha(){
+    // F5 Spread for Prism Carry: distribute the whole cycle's new-detail
+    // admission evenly over its 2 or 3 displayed frames. target = 1 - Stability
+    // (0.70 by default), so cadence2 uses 45.2% and cadence3 33.1% per frame and
+    // both reach the same 70% retention by the end of a full cycle.
+    const float target=std::clamp(1.0f-g_p_stability,0.05f,0.98f);
+    const float frames=(g_cadence>=3u)?3.0f:2.0f;
+    return 1.0f-std::pow(1.0f-target,1.0f/frames);
 }
 void fill_consts(consts_t &c,ID3D12Resource *motion,ID3D12Resource *depth,unsigned history,unsigned mode,
                  float msx,float msy,bool depth_inverted,float spread){
@@ -1674,13 +1755,13 @@ bool arm(ID3D12Device *dev,unsigned width,unsigned height,DXGI_FORMAT fmt){
     g_active.store(true,std::memory_order_release);
     char line[640]; snprintf(line,sizeof line,
         "[MGPU][NRREUSE] ARMED %ux%u fmt=%d: engine=%s cadence=%u depth_tol=%.3f steady=%.2f guard=%.3f; %s.",
-        g_w,g_h,(int)g_fmt,g_prism?"PRISM-CARRY(log2 edit + landed + warp + fill + stability/steady)":"F5-detail",
+        g_w,g_h,(int)g_fmt,g_prism?"PRISM-CARRY(log2 edit + landed + warp + fill + F5 spread + flow-conf)":"F5-detail",
         g_cadence,(double)g_depth_tol,(double)(g_prism?g_p_steady:g_steady),(double)g_guard_max,
-        g_prism?"" : (g_cadence==2u?"every-2: 1 full + 1 reuse, spread off, F5 Steady":"every-3: spread 1/3-1/2-1 on display"));
+        g_prism?"uniform spread across cadence (F5 Spread), flow-confidence gated" : "uniform spread across cadence (F5 Spread)");
     mgpu::diag::info(line);
     if(g_prism){
-        snprintf(line,sizeof line,"[MGPU][NRREUSE] prism carry params: stability=%.2f steady=%.2f band=%.3f (Blend=%.2f).",
-                 (double)g_p_stability,(double)g_p_steady,(double)g_p_band,(double)(1.0f-g_p_stability));
+        snprintf(line,sizeof line,"[MGPU][NRREUSE] prism carry params: stability=%.2f steady=%.2f band=%.3f target=%.2f per-frame spread=%.3f flow=full-res.",
+                 (double)g_p_stability,(double)g_p_steady,(double)g_p_band,(double)(1.0f-g_p_stability),(double)spread_alpha());
         mgpu::diag::info(line);
     }
     return true;
@@ -1715,13 +1796,15 @@ static ID3D12Resource *capture_prism(ID3D12GraphicsCommandList *cl,ID3D12Resourc
     srv(p,5,hist_ok?g_guide[prev]:base,hist_ok?DXGI_FORMAT_R32G32B32A32_FLOAT:g_fmt);
     srv(p,6,hist_ok?g_warpL[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
     srv(p,7,neural,g_fmt);
+    ID3D12Resource *confres=use_flow?g_flow_conf[g_fl_cur_out]:nullptr;
+    srv(p,8,confres?confres:base,confres?DXGI_FORMAT_R32_FLOAT:g_fmt);
     uav(p,0,g_out,g_fmt); uav(p,1,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT);
     uav(p,3,g_warpL[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,4,g_edit[lnew],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav_buffer(p,5,g_drop);
-    consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,0u,fmx,fmy,depth_inverted,0.0f);
-    c.have_shown=g_landed_valid?1u:0u; c.spread_amount=1.0f-g_p_stability;
+    consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,0u,fmx,fmy,depth_inverted,spread_alpha());
+    c.have_shown=g_landed_valid?1u:0u; c.spread_amount=spread_alpha(); c.pad0=confres?1u:0u;
     c.f0=g_p_steady; c.f1=g_p_band; c.f2=0.0f;
     dispatch_prism(cl,p,c);
     barrier(cl,neural,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1769,13 +1852,15 @@ static ID3D12Resource *compose_prism(ID3D12GraphicsCommandList *cl,unsigned pari
     srv(p,5,g_guide[prev],DXGI_FORMAT_R32G32B32A32_FLOAT);
     srv(p,6,g_warpL[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
     srv(p,7,base,g_fmt);
+    ID3D12Resource *confres=use_flow?g_flow_conf[g_fl_cur_out]:nullptr;
+    srv(p,8,confres?confres:base,confres?DXGI_FORMAT_R32_FLOAT:g_fmt);
     uav(p,0,g_out,g_fmt); uav(p,1,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT);
     uav(p,3,g_warpL[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,4,g_edit[landedOther],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav_buffer(p,5,g_drop);
-    consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,mode,fmx,fmy,depth_inverted,1.0f-g_p_stability);
-    c.have_shown=1u; c.spread_amount=1.0f-g_p_stability; c.f0=0.0f; c.f1=0.0f; c.f2=0.0f;
+    consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,mode,fmx,fmy,depth_inverted,spread_alpha());
+    c.have_shown=1u; c.spread_amount=spread_alpha(); c.pad0=confres?1u:0u; c.f0=0.0f; c.f1=0.0f; c.f2=0.0f;
     dispatch_prism(cl,p,c);
     barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
     barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
@@ -1785,8 +1870,8 @@ static ID3D12Resource *compose_prism(ID3D12GraphicsCommandList *cl,unsigned pari
     g_cur=next; g_last_kind=2; ++g_composes;
     if(g_composes==1ull||g_composes%600ull==0ull){
         char line[340]; snprintf(line,sizeof line,
-            "[MGPU][NRREUSE][LIVE] engine=PRISM captures=%llu composes=%llu cadence=%u since=%u mode=%u blend=%.2f motion=%s.",
-            g_captures,g_composes,g_cadence,g_since_capture,mode,(double)(1.0f-g_p_stability),use_flow?"FLOW":(motion?"REAL":"MISSING"));
+            "[MGPU][NRREUSE][LIVE] engine=PRISM captures=%llu composes=%llu cadence=%u since=%u mode=%u spread_alpha=%.3f motion=%s.",
+            g_captures,g_composes,g_cadence,g_since_capture,mode,(double)spread_alpha(),use_flow?"FLOW":(motion?"REAL":"MISSING"));
         mgpu::diag::info(line);
     }
     return g_out;
@@ -1811,9 +1896,10 @@ ID3D12Resource *capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D1
     srv(p,3,motion?motion:base,motion?(DXGI_FORMAT)motion->GetDesc().Format:g_fmt);
     srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
     srv(p,5,hist_ok?g_shown[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
+    srv(p,8,base,g_fmt);
     uav(p,0,g_out,g_fmt); uav(p,1,g_edit[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT); uav(p,3,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT); uav_buffer(p,4,g_drop);
-    float spread=(hist_ok && g_cadence>=3u)?(2.0f/3.0f):0.0f;
+    float spread=hist_ok?(1.0f-spread_alpha()):0.0f;
     consts_t c{}; fill_consts(c,motion,depth,hist_ok?1u:0u,0u,msx,msy,depth_inverted,spread);
     dispatch(cl,p,c);
     barrier(cl,neural,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1850,10 +1936,10 @@ ID3D12Resource *compose(ID3D12GraphicsCommandList *cl,unsigned parity,ID3D12Reso
     srv(p,3,motion?motion:base,motion?(DXGI_FORMAT)motion->GetDesc().Format:g_fmt);
     srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
     srv(p,5,g_shown[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv(p,8,base,g_fmt);
     uav(p,0,g_out,g_fmt); uav(p,1,g_edit[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT); uav(p,3,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT); uav_buffer(p,4,g_drop);
-    float spread=0.0f;
-    if(g_cadence>=3u) spread=(g_since_capture==1u)?0.5f:0.0f;
+    float spread=1.0f-spread_alpha();
     consts_t c{}; fill_consts(c,motion,depth,hist_ok?1u:0u,1u,msx,msy,depth_inverted,spread);
     dispatch(cl,p,c);
     barrier(cl,g_edit[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_edit[next]=true;
