@@ -1,5 +1,27 @@
 # 更新记录
 
+## 2.5（NR杀手）— 2026-12-21
+
+### 修改思路
+
+- 将 LumeniteFX Kernel 的 Flow 管线移植为 GPU1 的 7 个 D3D12 compute 着色器：亮度金字塔、ZMSAD 粗搜索、Lucas-Kanade 亚像素细化、双边中值、置信度、两遍 à-trous 平滑与 `/4` 输出。
+- 引入 Prism Carry v2 两段式复用：完整 NR 发射帧保存 landed edit，下一复用帧按 `Blend=0.70` 落地混合，后续帧沿 carry + landed warp 追踪，同深度邻域填充新露出区域。
+- 稳定节奏固定为 `NRCadence=3`（1 完整 NR + 2 光流复用）；验证 `NRCadence=1` 连续光流补帧会累积误差产生大波浪，自适应 cadence1 分支已移除。
+- 保留副卡 DLSS FG 2x／4x、FGPairFlow、三遍串行与每遍独立网络／分辨率控制。
+- 面板与叠加层标题更名为 `MGPU Prism 2.5（NR杀手）`。
+- 新增《白银之城》本地参数快照 `configs/silver-palace.ini`；核对剑星／异环／白银之城三份本地配置的关键键。
+- 新增实验路径源码：双向两侧复用 `src/prism_bidi.cpp`、GPU1 XeSS FG 2x `src/fg_xess.cpp`，默认关闭。
+- 新增 LumeniteFX AGNYA 许可原文 `licenses/LumeniteFX-AGNYA.txt`。
+- 鼠标输入修复：白银之城本地配置和默认 `mgpu.ini` 启用 `DcompOverlay=1` + `PanelOverPicture=1`，神经画面叠加在游戏窗口上，鼠标／键盘由游戏原生接收；同步修正 `DcompOverlay=0` 独立窗口模式的 click-through/NOACTIVATE 焦点处理。
+
+### 实测与限制
+
+- 白银之城（3070 Ti + 5060 Ti，4K，D3D12）：`engine=PRISM cadence=3 motion=FLOW`，`captures=5523 composes=10800`，约 1:1.96。
+- DLSS FG 2x：`handoffs=16680 generated=16679 presented-gen=16676 presented-real=16677 dropped=2 errors=0 invalid-input=0`。
+- 用户实机观感：大波浪消失，画面达到目标观感约 70%；剩余差距在遮挡边缘、新露出区域与 `/4` 光流细节。
+- 光流是屏幕空间估计，不能恢复屏幕外几何；尚无 GTA6／异环实机验收、PresentMon 独立显示对照或多机型长时间记录。
+- 本版为实验性预发布，不保证所有游戏／显卡零闪烁、零拖影或固定帧率提升。
+
 ## 2.2 — 2026-11-19
 
 ### 修改思路
@@ -19,7 +41,6 @@
 - 帧间距标准差 2.82 ms：4x 间隔与 165 Hz vblank 不成整数比，DWM 吸附产生 1–2 vblank 散布，非丢帧。
 - 大小网络选择需要 nvngx_dlssnr.dll ≥ 310.9.16。
 - 本版仍是实验性预发布；其他游戏与显卡组合的闪烁/拖影特性需各自验证。
-
 
 ## 2.1 — 2026-11-18
 

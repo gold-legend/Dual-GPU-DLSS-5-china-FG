@@ -1,55 +1,130 @@
-# MGPU Prism FG 2.1
+# MGPU Prism 2.5（NR杀手）
 
-**双卡 DLSS 神经渲染、三遍串行 Prism 处理，以及位于神经输出之后的 DLSS Frame Generation 2x／4x。**
+**专为《GTA6》《白银之城》《异环》等次世代重型作品开发的双卡神经渲染项目：主卡渲染游戏，副卡执行 DLSS NR、Prism 2.5 光流复用、神经呈现与 DLSS Frame Generation，目标是把双卡链路压到超高的性能表现。**
 
-这是基于 **MGPU／Neural Coprocessor 0.6.0** 与 **Prism NR** 的社区二次开发版本。主卡渲染游戏，副卡执行神经处理与帧生成；当前主路径使用 NVIDIA DLSS FG，不再沿用 1.0 的 AMD Optical Flow／XeSS FG。
+这是基于 **MGPU／Neural Coprocessor 0.6.0**、**Prism NR** 与 **LumeniteFX Kernel** 的社区二次开发版本。它不是 NVIDIA、Prism NR、LumeniteFX 或游戏厂商的官方组件，也不是简单的参数合集：2.5 新增了副卡光流估计、Prism Carry 两段式落地复用、NR 每 2／3 帧调度和双卡帧生成链路，是面向重型 4K 游戏负载的完整工程版本。
 
-> **2.1 是实验性预发布版本。** 它不是 NVIDIA、Prism NR 或游戏厂商的官方组件，不承诺所有游戏兼容、精确四倍、零闪烁或零拖影。请先在离线单机中测试。
+> **实验性预发布版本。** 不承诺所有游戏兼容、所有显卡组合零闪烁／零拖影或固定性能提升。当前实机验收记录来自《白银之城》；《GTA6》与《异环》作为首要适配目标和本地参数对照保留，仍需各自实机验证。优先用于离线单机。
 
-## 2.1 的修改思路
+## 一、工作流程
 
-- **先计时定位**：为三遍分别增加 input＋Down、NGX、Fit＋Compose 的只读副卡 GPU 分段计时，避免用单一 FPS 误判瓶颈。
-- **删除无效历史捕获**：当前 PX1 路径没有实际读取 `gHistory`，因此不再每遍执行无消费者的 `CS_Capture`；旧路径代码和资源保留。
-- **复用肤色遮罩**：`SkinMask` 每像素计算一次并复用于 GuardEdit 与肤色分支，不改变颜色数学。
-- **修正面板读数**：网络分辨率控件读取第一遍实际比例，处理全部 30% 时面板仍显示旧全局值的问题。
-- **保留用户功能**：三遍串行、第三遍最终输出、每遍自定义控制、Prism 调色、角色守护和 DLSS FG 2x／4x 不变。
+Prism 2.5 的主路径如下：
 
-本机分段记录中，三遍 Fit＋Compose 合计由 3.992 ms 降至 3.807 ms，减少约 0.185 ms；两轮不是严格同场景同帧 A/B，不能据此承诺固定 FPS 提升。优化后的实机画质仍待用户复验。详细数据见[实测与验收边界](RESULTS.md)。
+```text
+主卡 GPU0：游戏渲染／游戏自身 DLSS SR
+  ↓ 按游戏帧序号绑定颜色、深度与运动向量
+  ↓ 共享堆 / copy queue / fence 跨卡传输，不把神经结果回传给游戏卡
+副卡 GPU1：DLSS NR 完整求值（每 NRCadence 帧一次，默认每 3 帧一次）
+  ↓ 同时运行 Lumenite 光流金字塔，生成当前帧→上一帧的光流场
+副卡 GPU1：Prism PX1 / Finish 编辑量拟合与当前帧重建
+  ↓ 发射帧保存 landed edit，不当帧直接硬切显示
+副卡 GPU1：复用帧用 Prism Carry 沿光流追踪 landed edit
+  ↓ 落地帧按 Blend=0.70 与旧 carry 混合，Steady=0.50 / Band=±0.06 压偏差
+  ↓ 后续复用帧继续 carry + landed warp 追踪，新露出区域用同深度邻域填充
+副卡 GPU1：DLSS Frame Generation 2x／4x（可选 XeSS FG 2x 实验路径）
+  ↓ Present → 显示器
+```
 
-## 保留的 2.0 基线能力
+关键点：
 
-- **三遍串行神经处理**：三遍使用各自独立的 NGX 历史，最终颜色取第三遍输出，不把第一遍或第二遍误当成最终画面。
-- **Prism PX1 当前帧重建**：在低分辨率神经结果上拟合编辑量，再合成到当前原生颜色；不是简单拉伸低分辨率神经图。
-- **每遍独立控制**：独立面板提供遍数、网络模型、网络分辨率、强度和风格控制。自定义分辨率上调仍存在已知失效问题，详见下文。
-- **DLSS FG 2x／4x**：在副卡上、神经处理之后生成并呈现输出帧。2x 每组生成一张中间帧，4x 每组生成三张不同时间位置的中间帧。
-- **跨卡同帧绑定**：颜色、深度、运动向量与游戏帧序号绑定，减少跨卡预取时把不同帧输入拼在一起的风险。
-- **PX1 运动残余约束**：只约束运动中的编辑残余，尽量保留静止清晰度；本机观察为运动闪烁明显减轻，但仍有轻微、频率较快的闪烁。
-- **神经开关交接**：关闭神经画面时先结束 FG pacing 线程，再交还主 worker 呈现；该修复已通过自动测试，尚待完整实机复验。
-- **不设发布默认帧率上限**：`FrameCap` 默认关闭。测试机曾使用 30 FPS 上限，那不是给其他用户设置的推荐值。
+- **GPU1 自己算光流，不依赖游戏 MV 做复用追踪**；游戏 MV 仍可交给 DLSS FG 使用，两条链互不混淆。
+- **`NRCadence=3` 是稳定默认**：一帧完整 NR 锚点 + 两帧 Prism 光流复用。完整 NR 每 3 帧把误差清零，避免光流连续传播累积成大波浪。
+- **`NRCadence=1` 不推荐**：1 帧完整 NR 只间隔 1 帧，若落入连续光流-only 补帧会缺少新锚点，实测出现大面积波浪状扭曲；自适应 cadence1 光流补帧分支已移除。
+- **光流误差不会回写 NGX 历史**：复用帧只影响当前显示画面，不把重投影像素再喂给神经网络。
+- 神经遍数、NR 更新节奏和 FG 倍率是三个独立概念：`Passes` 是串行 NR 遍数，`NRCadence` 是 NR／复用节奏，`FGX／FGMulti` 是输出帧生成倍率。
 
 处理链与计数器含义见[架构说明](ARCHITECTURE.md)。
 
-## 当前实测能说明什么
+## 二、项目借鉴
 
-测试环境为《剑星》、Windows 11、RTX 3070 Ti 渲染、RTX 5060 Ti 神经处理，3840×2160 输出。
+2.5 站在多个开源项目的肩膀上，只在自己的双卡桥接链上重新适配：
 
-2.0 基线的运行日志持续记录 `requested=4x`、`this-group=4x`、生成帧和真实帧呈现，且 `errors=0`；桥接器的 `DXGI_FRAME_STATISTICS` 也报告了显示帧与 vblank 间隔。这支持 **4x 路径正在生成、提交并有帧进入显示统计**。
+- **MGPU／Neural Coprocessor 0.6.0**（Marcelo Guibout，MIT）：双卡传输、NGX 句柄、DLSS NR／FG 基础链路。
+- **Prism NR**（ChefZC／ChefDavid0815，MIT）：独立中文面板、PX1 编辑量拟合、Carry／landed／Steady／Fill 复用思路、调色与角色守护。
+- **LumeniteFX Kernel**（Afzaal / Kaidō，AGNYA License Rev 1.4）：2.5 的光流金字塔核心参考。我们把其中 Flow 管线移植为 GPU1 的 D3D12 compute 着色器，而不是加载 ReShade `.fx` 效果；许可原文见 `licenses/LumeniteFX-AGNYA.txt`。AGNYA 许可允许私有修改，公开分发修改版需要作者许可，发布前请由发布者确认。
+- **Prism NR dl-1.10.1** 与 **OptiScaler F5** 细节复用路线：提供 Carry 时序、复用帧混合和细节保留的对比基线。
+- **DLSSNR-AMD**（mochizuki0323）：双向两侧复用的实验实现参考，对应 `src/prism_bidi.cpp`，默认不启用。
+- **ReShade**（Crosire，BSD 三条款）、**Dear ImGui**、**MinHook**、**DLSSNR-Cost-Scaler**、**JetBrains Mono**：运行与界面基础。
 
-但 PresentMon 2.6.0 三次采样都出现大量 ETW 事件丢失，未生成可用 CSV，因此 **尚未完成独立 PresentMon 的开启／关闭真实显示帧率对照**。不能把 `generated`、`presented-gen` 或面板总 FPS 单独写成“外部工具确认精确四倍”。
+详细归属、许可路径和不分发项见[第三方授权说明](THIRD_PARTY.md)。
 
-详细条件与未验收项目见[实测与验收边界](RESULTS.md)。
+## 三、功能介绍
 
-## 运行环境
+- **Prism 2.5（NR杀手）**：独立中文面板与叠加层标题已更名为 `MGPU Prism 2.5（NR杀手）`，面板控制遍数、每遍网络、每遍分辨率、强度、风格、调色、角色守护、NR 节奏、DLSS FG 和实验选项。
+- **副卡 Lumenite 光流估计**：GPU1 compute 完整实现亮度金字塔、ZMSAD 粗搜索、Lucas-Kanade 亚像素细化、双边中值、置信度、两遍 à-trous 平滑，输出 `/4` 光流场给 Prism 复用。
+- **Prism Carry v2 两段式复用**：发射帧只计算并保存 `log2(neural/base)` 编辑量；落地帧才用深度校验 warp 采样并按 `Blend=0.70` 混合；复用帧继续 carry 追踪，同深度邻域填充新露出区域；完整帧保留 `Steady=0.50`、`PrismBand=±0.06` 窄带限制。
+- **NR 节奏**：支持 `NRCadence=2/3`，发布默认 `NRCadence=3`；每 3 帧完成 1 次完整 NR 与 2 次 Prism 复用，降低副卡神经求值压力。
+- **DLSS FG 2x／4x**：副卡 DLSS Frame Generation，2x 每组一张中间帧，4x 每组三张不同时间位置生成帧；默认配置 `FrameGen=4`、`FGX=2`、`FGMulti=2`（已实测 2x），4x 可通过配置或面板切到 4。
+- **FGPairFlow**：2.4 起为全局缺省，FG 从两张最终颜色图独立估计运动，不改变 NR 的向量选择；`FGPairFlow=0` 可回退旧 FG 输入。
+- **每遍独立控制**：三遍串行、每遍独立网络 Light／Full 与 30%–100% 分辨率滑条、第三遍最终输出。
+- **双卡零回传呈现**：GPU1 本地完成 NR、Prism、FG 和 Present；提供 DcompOverlay 与独立窗口两种呈现方式。
+- **实验路径**：`XeSSFG=1` 的 GPU1 XeSS Frame Generation 2x（`src/fg_xess.cpp`）；`PrismBidi` 双向复用（`src/prism_bidi.cpp`）。两者默认关闭，不作为本次验收结论。
+- **测试与诊断**：`Perf11`、`FGInstr`、`LatSplit`、`[MGPU][NRREUSE]` 周期日志、`[MGPU][FG]` 计数可用于定位瓶颈。
 
-- 64 位 Windows；本机记录来自 Windows 11。
-- 两张可用显卡；游戏渲染卡与神经处理卡由实际显示与 Windows 图形设置决定。
-- 神经处理卡必须能运行用户本机的 DLSS NR 与 DLSS FG。
-- 游戏需能安装支持 add-on 的 64 位 ReShade；2.1 的实机重点是 D3D12。
-- 用户需合法自备 `nvngx_dlssnr.dll`；使用 DLSS FG 时还需自备 `nvngx_dlssg.dll`。**项目不分发 NVIDIA DLL 或模型。**
+## 四、新算法写明
 
-## 安装
+### 1. GPU1 Lumenite 光流（`src/prism_reuse.cpp`）
 
-按照[中文安装与排障指南](INSTALL.md)操作。核心目录如下，`<游戏目录>` 指游戏实际 exe 所在目录：
+从 LumeniteFX Kernel 的 Flow 管线移植为 7 个 D3D12 compute 着色器：
+
+1. **亮度金字塔**：`/8` 直接取亮度，再 box 降采样到 `/16 /32 /64 /128`；只比亮度，规避色彩与曝光差异。
+2. **粗层 `/128` 搜索**：候选为上一帧光流和零向量二选一；`7×7` 窗口搜索；代价函数为 **9 点零均值 SAD（ZMSAD）+ 深度惩罚**，亮度整体变化不影响匹配，深度不一致最高乘 4。
+3. **逐级放大 `/64→/8`**：每级对粗层 `3×3` 邻域 + 上一帧光流共 10 个候选做 ZMSAD 锦标赛；随后 **6×6 高斯窗 Lucas-Kanade 亚像素细化** 2 次迭代，用结构张量特征值把弱纹理解拉向种子；最后过 **3×3 双边中值**（亮度门限 0.05）砍掉光流尖刺。
+4. **置信度 `/8`**：由 pattern 方差相似度、4 邻域空间一致性、运动长度惩罚合成；采用非对称时间 EMA（变差快速降权，变好慢跟）。
+5. **两遍 à-trous 平滑 `/8`**：权重为 `置信度^3 × 亮度相似 × 深度门控`，dilation 先 1 后 2；填补低纹理区域的光流洞且不跨物体边缘扩散。
+6. **最终上采样 `/8 → /4`**：双线性上采样后交给 Prism 读取；这是当前精度边界，也是剩余细节损失的主要来源之一。
+
+移植中保留了 Lumenite 的逐级结构，但把 ReShade 全局 shader 改成了 MGPU 的双缓冲 descriptor heap 与 GPU1 compute PSO，每帧在 `capture_prism`／`compose_prism` 开头更新。
+
+### 2. Prism Carry v2 两段式复用
+
+- **发射帧（完整 NR 帧）**：先沿上一帧 carry 显示旧 landed edit；新 NR 结果只计算为 `log2(neural/base)` 并保存为新的 landed edit，不在本帧直接切换显示。
+- **落地帧（下一复用帧）**：发射帧的进行中 warp 转为 landed warp，通过深度校验采样新的 landed edit，按 `Blend=0.70` 与旧 carry 混合后显示。
+- **后续复用帧**：沿 carry + landed warp 追踪，避免逐帧二次重采样；新露出区域用 2／4／8／16／32 px 同深度邻域填充。
+- **稳定约束**：完整帧 `Steady=0.50`、`PrismBand=±0.06` 档窄带限制只压偏差，不整段拉旧值；`PrismStability=0.30` 控制 carry 扩散强度，`ReuseGuardMaxDropped=0.0` 关闭额外丢弃门限。
+- 这套“保存—落地—追踪”流程，避免新 NR 与上一轮复用画面在同帧硬切造成整屏闪烁；这是 2.5 画质改善的核心之一。
+
+### 3. F5 细节复用基础与路径边界
+
+Prism 2.5 底层仍保留 OptiScaler F5 风格的 `log2` 细节编辑量复用与深度门控；2.5 在其上叠加 Prism Carry 两段式落地与 GPU1 光流。先前的 `adaptive_cad1`（NRCadence=1 自适应光流补帧）与复用置信度门控都因实机出现大波浪或收益不足而回退，不包含在发布源码中。
+
+### 4. 实验算法（默认关闭）
+
+- **双向两侧复用**（`src/prism_bidi.cpp`）：移植 DLSSNR-AMD 默认调度，相邻两个 NR 锚点共同重建中间帧，`delay=false` 非拆分双向；仅作研究选项。
+- **XeSS FG 2x**（`src/fg_xess.cpp`）：在 GPU1 包装 Prism 交换链，使用 GPU1 本地代理运动／深度纹理，让 XeSS-FG 在副卡生成 2x 中间帧；需要 XeSS SDK 运行库，默认关闭。
+
+## 五、实机数据与验收边界
+
+测试环境：《白银之城》，Windows 11，RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，3840×2160，D3D12。
+
+本次稳定版日志记录（`ReShade.log`）：
+
+```text
+[MGPU][NRREUSE][LIVE] engine=PRISM captures=5523 composes=10800
+                       cadence=3 since=1 mode=1 blend=0.70 motion=FLOW
+[MGPU][NRREUSE][LIVE] engine=PRISM ... stability=0.30 steady=0.50 band=0.060
+[MGPU][FG] handoffs=16680 generated=16679 presented-gen=16676
+           presented-real=16677 dropped=2 real-fallbacks=0
+           invalid-input=0 busy=0 errors=0 pace=1 phase=75 pair-pairs=16679
+           pair-history-fallback=1 half-ms=5.50; GPU1 imports=0
+```
+
+- `captures=5523` 与 `composes=10800` 的比例约 `1:1.96`，对应 `NRCadence=3` 的“1 次完整 NR + 2 次 Prism 复用”节奏。
+- `engine=PRISM`、`motion=FLOW` 证明复用帧使用的是 GPU1 自算 Lumenite 光流，不是游戏 MV 或 Prism fg_pair_flow 冒充。
+- FG 计数约 `handoffs ≈ generated ≈ presented-gen ≈ presented-real`，`errors=0`、`invalid-input=0`，说明 2x DLSS FG 路径稳定生成并提交。
+- 用户实机观感：`NRCadence=3` 下大波浪消失，画面达到目标观感的约 **70%**；剩余差距主要在高速转动新露出区域、遮挡边缘与 `/4` 光流场造成的细节锐度。
+- 这些是单机单游戏记录，不是 GTA6／异环／跨硬件兼容性证明；PresentMon 独立显示对照、长时间稳定性与多游戏验收仍未完成。
+
+更多边界见[实测与验收边界](RESULTS.md)。
+
+## 六、运行环境与安装
+
+- 64 位 Windows；本机为 Windows 11。
+- 两张可用 NVIDIA 显卡；副卡必须能运行 DLSS NR（以及使用 DLSS FG 时的 DLSSG）。
+- 游戏需安装支持 add-on 的 64 位 ReShade；2.5 实机重点是 D3D12。
+- 用户需自备 `nvngx_dlssnr.dll`、`nvngx_dlssg.dll`；**项目不分发 NVIDIA DLL、模型或 SDK 头文件**。
+
+核心目录（`<游戏目录>` 为实际 exe 所在目录）：
 
 ```text
 <游戏目录>/
@@ -57,6 +132,7 @@
 ├─ mgpu.ini
 ├─ gpu1.ini
 ├─ ReShade2.ini
+├─ panel_simple.txt
 ├─ mgpu/
 │  ├─ nvngx_dlssnr.dll        用户自备，不随包提供
 │  └─ nvngx_dlssg.dll         仅 DLSS FG 需要，用户自备
@@ -65,11 +141,9 @@
       └─ mgpu_depth_tap.fx
 ```
 
-插件文件名中的 `nvngx.dll` 是完整文件名的一部分，不要删掉。NVIDIA 模块只放在 `mgpu` 子目录，不要放在游戏 exe 旁。
+插件文件名中的 `nvngx.dll` 是完整文件名的一部分，不能修改。NVIDIA 模块必须放在 `mgpu` 子目录，不要放在 exe 旁。详细步骤见[中文安装与排障指南](INSTALL.md)。
 
-发布配置默认 `FrameGen=0`、`FGMulti=2`、`Passes=1`，且不设置插件帧率上限。面板中选择 DLSS FG 2x／4x 后，**完整退出并重启游戏**才会创建或关闭对应生成路径。
-
-## 面板与快捷键
+## 七、面板与快捷键
 
 | 操作 | 按键 |
 |---|---|
@@ -82,54 +156,59 @@
 
 `Home` 属于 ReShade。独立面板配置位于 `mgpu_panel.ini`；可把 `[Panel]` 下的 `OverlayKey=Multiply` 改为 `OverlayKey=F8` 等受支持键名。
 
-## 已知问题与使用边界
+## 八、游戏本地参数对照
 
-- 静止画面较稳定，但运动时仍可能出现轻微快速闪烁；DLSS FG 还可能产生果冻、遮挡或细小物体伪影。
-- **每遍自定义分辨率向上调节仍有失效问题**，不能宣称任意自定义比例都已生效；降低分辨率与上调后的复验要分开记录。
-- 关闭神经画面的线程交接修复已做自动测试，但尚未完成用户实机确认。
-- 2.1 的合成开销优化不构成闪烁／拖影修复，优化后的实机画质仍待复验。
-- 帧生成只增加输出帧，不同步提高游戏模拟率、输入采样率或神经求值率。
-- 不要同时启用游戏自身 FG 或第二条神经处理路径。
+以下文件是本机实机配置快照，用于玩家对照，不代表所有机器都应照抄。先退出游戏，把目标文件复制为游戏 exe 旁的 `mgpu.ini`；替换前保留自己的配置。
+
+- **[白银之城本地参数](configs/silver-palace.ini)**：本次 Prism 2.5 实机验收快照。RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，4K，`Depth=1`、`MVec=3`、`DepthInverted=1`、`Passes=1`、`NRScale=0.51`、`NRCadence=3`、`PrismCarry=1`、`PrismStability=0.30`、`PrismSteady=0.50`、`PrismBand=0.06`、`FrameGen=4`、`FGX=2`、`FGMulti=2`、`FGPairFlow=1`、`FGRealMV=1`、`DcompOverlay=1`、`PanelOverPicture=1`。**不要把这个配置的 `NRCadence` 改成 1。**
+- **[剑星本地参数](configs/stellar-blade.ini)**：RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，4K，三遍串行网络的本地对照快照；NR 保留真实游戏向量，`NRVectors=chain`、`PrismNRVecZero=0`，FG 4x。文件故意不写 `FGPairFlow`，用于对照全局缺省开启规则。`FrameCap=115`、`Perf11=1`、`FGInstr=1`、`LatSplit=1` 为测试值，不是通用推荐。
+- **[异环本地参数](configs/yihuan.ini)**：保留该游戏的 NR 零向量路线，`MVecTap=0`、`MVecLearned=99`；`FGPairFlow=1` 是 FG 独立运动来源，不改变 NR 的每游戏向量选择。另附 `configs/yihuan_finish_grade.ini` 的 17 项自定义调色。
+
+本地化参数已验证：三份配置关键开关与本机 `mgpu.ini` 一致；`silver-palace.ini` 新增的 `PrismCarry`、`NRCadence`、`PrismStability`、`PrismSteady`、`PrismBand`、`ReuseGuardMaxDropped` 键均存在于解析器且值在合法范围。以上快照只说明对应实机配置和运行验证条件，不承诺其他机器无闪烁、无拖影或相同帧率。
+
+## 九、已知问题与使用边界
+
+- `NRCadence=1` 在连续光流补帧下会累积误差并产生大面积波浪；发布默认必须使用 `NRCadence=3`（或回退到 2）。
+- 光流是屏幕空间、`/4` 网格估计：遮挡背后和屏幕外新露出区域无法真正恢复，高速转动边缘与细节锐度仍有限；当前观感约达到目标的 70%。
+- 不声称“所有场景零闪烁／零拖影”；DLSS FG 自身还可能产生果冻、遮挡或细小物体伪影。
 - 运行中不要修改游戏分辨率、DLSS 模式或会重建交换链的选项；先退出再修改。
-- 注入、窗口 hook 与第三方覆盖层可能触发反作弊；在线游戏的账号风险由使用者承担。
-- 尚无多机型、多游戏、长时间稳定性与端到端输入延迟验收。
+- 注入、窗口 hook 与第三方覆盖层可能触发反作弊；在线游戏账号风险由使用者承担。
+- **鼠标操作 NR 画面（本版已修复）**：单显示器默认 `DcompOverlay=1` + `PanelOverPicture=1`，神经画面直接叠加在游戏自身窗口上，游戏原生接收鼠标和键盘，面板打开时也可用鼠标操作。仅在强制 `DcompOverlay=0` 的独立呈现窗口模式下，分屏/覆盖窗口可能无法用鼠标操作 NR 画面，需要手柄辅助操作（属于机制 bug，推荐玩支持手柄的游戏，或切回 `DcompOverlay=1`）。
+- 尚无 GTA6／异环／多机型／长时间稳定性／端到端输入延迟验收；`GTA6` 为面向开发的首要目标之一，不是已完成实机认证的结论。
 
-## 源码与构建
+## 十、源码与构建
 
 核心实现：
 
 ```text
-src/gpu1_context.cpp       多遍神经链、最终输出、跨卡输入绑定与分段计时
+src/prism_reuse.cpp        GPU1 Lumenite 光流 + Prism Carry v2 复用 / F5 细节复用
+src/prism_reuse.hpp        复用模块接口与配置
+src/prism_bidi.cpp         双向两侧复用实验路径
+src/fg_xess.cpp            GPU1 XeSS FG 2x 实验路径
+src/gpu1_context.cpp       多遍神经链、跨卡输入、NR 节奏、最终输出与分段计时
 src/prism_x1_multi.cpp     独立 PX1 实例与三遍包装
 src/prism_x1.cpp           GuidedFit、当前帧重建、GuardEdit 与合成
 src/prism_finish.cpp       Prism 调色、风格与角色守护
 src/fg_gpu1.cpp            副卡 DLSS FG 2x／4x、调度和 Present 交接
-src/poverlay.cpp           独立中文面板
+src/fg_pair_flow.cpp       FG 颜色对独立运动估计（FGPairFlow）
+src/poverlay.cpp           独立中文面板与叠加层
 src/worker.cpp             神经开关与呈现线程交接
 ```
 
-2.1 Release 构建成功，CTest 10／10 通过。构建工具、依赖获取和复现边界见[构建说明](BUILD.md)。源码包不附带 NVIDIA SDK 头文件；构建者需阅读官方许可后运行 `tools/fetch_ngx_headers.ps1` 获取固定版本。
+发布副本已独立完成 CMake + Visual Studio 17 2022 Release 构建验证（`mgpu_bridge.addon64` SHA-256 `D3E2A367FF048B31D586D2BF5716908331C7D53B0F617F864322B00964B1273F`，含 overlay panel），内置 Prism shader 已通过 `fxc cs_5_0 /O3` 校验。构建工具、依赖获取和复现边界见[构建说明](BUILD.md)。源码包不附带 NVIDIA SDK 头文件；构建者需阅读官方许可后运行 `tools/fetch_ngx_headers.ps1` 获取固定版本。
 
-## 致谢与授权
+## 十一、致谢与授权
 
 - MGPU／Neural Coprocessor：Marcelo Guibout，MIT。
 - Prism NR：ChefZC／ChefDavid0815，MIT。
+- LumeniteFX Kernel：Afzaal（Kaidō），AGNYA License Rev 1.4（见 `licenses/LumeniteFX-AGNYA.txt`）。
 - ReShade：Crosire 与贡献者，BSD 三条款。
 - Dear ImGui、MinHook、DLSSNR-Cost-Scaler、JetBrains Mono：各自原许可。
 
-详细归属见[第三方授权说明](THIRD_PARTY.md)。项目主体与新增代码沿用 [MIT 许可](LICENSE)，不代表上述作者或厂商为本分支背书。
-
-## 游戏本地参数对照
-
-这些文件是本机实机配置快照，用于玩家对照，不代表所有机器都应照抄。先退出游戏，再把目标文件复制为游戏 exe 旁的 `mgpu.ini`；替换前保留自己的配置。
-
-- [剑星本地参数](configs/stellar-blade.ini)：RTX 3070 Ti 渲染＋RTX 5060 Ti 神经处理，3840×2160、D3D12、三遍网络分辨率 69%／58%／58%、前两遍 `NRPreset=0`、第三遍 `NRPreset3=1`、`NRVectors=chain`、`PrismNRVecZero=0` 和 FG 4x。NR 保留真实游戏向量；不要混入异环的 `MVecSource=3`。文件故意不写 `FGPairFlow`，用于对照 2.4 的全局缺省开启规则。`FrameCap=115`、`Perf11=1`、`FGInstr=1`、`LatSplit=1` 是本机测试值，不是通用推荐；不需要 115 FPS 上限时删除 `FrameCap` 行。
-- [异环本地参数](configs/yihuan.ini)：保留该游戏的 NR 零向量路径，与剑星的真实 NR 向量路线不同。FGPairFlow 是 FG 的独立运动来源，不改变 NR 的每游戏向量选择。
-
-以上快照只说明对应实机配置和运行验证条件，不承诺其他机器无闪烁、无拖影或相同帧率。
+项目主体与新增代码沿用 [MIT 许可](LICENSE)，不代表上述作者或厂商为本分支背书。公开分发本修改版前，请特别确认 LumeniteFX AGNYA 许可对公开分发修改版的要求。
 
 ## 发布文件
 
-- `MGPU-Prism-FG-2.1-Runtime.zip`：插件、默认配置、深度 tap、中文安装说明与许可。
-- `MGPU-Prism-FG-2.1-Source.zip`：可审阅源码、构建脚本、测试与文档。
+- `MGPU-Prism-2.5-Runtime.zip`：插件、默认配置、深度 tap、中文安装说明与许可。
+- `MGPU-Prism-2.5-Source.zip`：可审阅源码、构建脚本、测试、本地参数与文档。
 - `SHA256SUMS.txt`：附件完整性校验。

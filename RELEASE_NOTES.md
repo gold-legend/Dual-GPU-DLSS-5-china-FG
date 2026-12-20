@@ -1,33 +1,44 @@
-# MGPU Prism 2.2
+# MGPU Prism 2.5（NR杀手）
 
-为年度游戏准备的双显卡方案——剑星、影之刃零、异环，以及 GTA6。享受极致的神经渲染体验。支持 A+N、N+N 混插，30 系适配。宣告光栅化的尽头。赶紧在 GTA6 为你的朋友购买第二块显卡吧。
+专为《GTA6》《白银之城》《异环》等次世代重型作品开发的双卡神经渲染方案。主卡渲染游戏，副卡执行 DLSS NR、Prism 2.5 光流复用、神经呈现与 DLSS Frame Generation；目标是在 4K 双卡负载下提供超高的性能表现，并显著改善 NR 复用画面的稳定性。
 
-2.2 是在 2.1 基础上的稳定性与帧生成验证版本：核心变化是**复现而不是发明**——把已被实机验证无闪烁、无拖影的 1.1.0 合成器着色器完整恢复为可编译源码，换用游戏真实运动向量驱动神经渲染与帧生成，帧生成 4x 经过显示侧实测验证，并把真实上屏帧数放进面板。
+> **实验性预发布版本。** 不承诺所有游戏兼容、所有显卡零闪烁／零拖影或固定性能提升。当前实机验收记录来自《白银之城》，GTA6／异环仍需各自实机验证。优先用于离线单机。
 
-> **实验性预发布版本。** 不承诺所有游戏兼容、所有显卡零闪烁、零拖影或固定性能提升。优先用于离线单机。
+## 2.5 修改思路
 
-## 2.2 修改思路
+2.5 的核心是**把复用链路从“游戏 MV + 硬切”换成“GPU1 自算光流 + Prism Carry 两段式落地”**：
 
-1. **恢复 1.1.0 合成器着色器**：从实机验证过的二进制中逐字节恢复 PX1 着色器源码（GuidedFit、Compose、Capture 四个入口），替换 2.1 中被掏空的版本。时域限幅器（±0.12 log2 残差摆动钳制）经对照实验证明是拖影来源，保持关闭；纯当前帧路径 + 真实运动向量即稳定。
-2. **真实运动向量替代零场**：移除 MVecSource=3 零场配置，DLSS-NR 直接绑定游戏 NGX 求值的真实运动向量（链式补齐迟到帧，帧号对齐）。神经渲染与帧生成共用同一条真实向量链。
-3. **帧生成 4x 显示侧验证**：修复 `FGInstr` 采样链路（Present 成功后喂帧统计），实测 1200 次上屏全部报告为已显示、错误 0：真实神经帧 ~28.8 fps → 显示 ~105 fps（3.6x 有效放大），帧间距均值 9.48 ms。
-4. **面板真实显示帧数**：pacing 线程每次真实上屏（生成帧+真实帧）计入 64 帧滚动窗口，面板显示"显示 ×× fps（含帧生成）"，与提交侧计数分开。
-5. **310.9 双网络选择**：升级 DLSS-NR 至 310.9.16，面板 P1/P2/P3 各自 Light-FP8／Full-FP8 实时切换（70 ms 重建），写入 NRPreset1/2/3 下次启动沿用。
-6. **每遍独立分辨率**：面板 P1/P2/P3 各自 30–100% 滑条实时生效（NRScale1/2/3），100% 为原生全分辨率直跑。
-7. **帧生成开关改为 4x**：面板"关／4x"，默认写入 FGMulti=4，适配 144–165 Hz 显示器。
-8. **面板更名 MGPU Prism 2.2**。
+1. **GPU1 Lumenite 光流**：在副卡上实现亮度金字塔、ZMSAD 粗搜索、Lucas-Kanade 亚像素细化、双边中值、置信度与两遍 à-trous 平滑，输出 `/4` 光流场，替代游戏 MV 喂给 Prism 复用。
+2. **Prism Carry v2 两段式时序**：完整 NR 发射帧只保存 `log2(neural/base)` landed edit，不当帧直接硬切显示；下一复用帧才通过深度校验 warp 采样新 edit，按 `Blend=0.70` 与旧 carry 混合。新 NR 与上一轮复用不再逐帧硬切，整屏闪烁被压下去。
+3. **`NRCadence=3` 稳定节奏**：1 帧完整 NR 锚点 + 2 帧光流复用。完整 NR 每 3 帧重置误差，避免连续光流传播累积成大面积波浪。实测 `captures=5523 / composes=10800`，约 1:1.96。
+4. **双卡 DLSS FG 与零回传呈现**：FG 继续在 GPU1 运行，2x 已验证 `errors=0`、`invalid-input=0`；保留 4x、FGPairFlow 与每遍独立网络／分辨率控制。
+5. **面板更名**：独立面板与叠加层标题改为 `MGPU Prism 2.5（NR杀手）`。
+6. **本地参数**：新增《白银之城》本地配置快照 `configs/silver-palace.ini`；保留剑星、异环本地参数对照，并全部核对 Prism 2.5 关键键。
+7. **新增实验源码**：双向两侧复用 `prism_bidi.cpp`（DLSSNR-AMD 调度参考）与 GPU1 XeSS FG 2x `fg_xess.cpp`，默认关闭。
+8. **鼠标输入修复**：单显示器默认启用 `DcompOverlay=1` + `PanelOverPicture=1`，神经画面叠加在游戏自身窗口上，游戏原生接收鼠标／键盘，面板打开时仍可用鼠标操作；同时修复 `DcompOverlay=0` 独立窗口模式下点击穿透与焦点回收逻辑。
 
-## 实机验证（剑星开发机）
+## 实机验证（白银之城开发机）
 
-RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，3840×2160，三遍串行 30%／30%／41%，FG 4x：
+RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，3840×2160，D3D12，`NRCadence=3`、`PrismCarry=1`、`Passes=1`、`NRScale=0.51`、DLSS FG 2x：
 
-- 静止与运动画面均无闪烁、无拖影（用户逐项判决）。
-- FGInstr 实测：1200 次上屏零丢失，`errors=0`；每游戏帧均进入帧生成组（每 NR job 消费 1.15 游戏帧）。
-- DLSSG 每个神经帧求值 3 次生成 1/3、2/3、3/3 中间帧。
-- 帧间距标准差 2.82 ms：28.8 fps 的 4x 间隔与 165 Hz vblank 栅格不成整数比，DWM 吸附造成 1–2 个 vblank 散布，属非整数倍率的正常物理现象，非丢帧。
+- `[MGPU][NRREUSE][LIVE] engine=PRISM cadence=3 motion=FLOW stability=0.30 steady=0.50 band=0.060`。
+- `[MGPU][FG] handoffs=16680 generated=16679 presented-gen=16676 presented-real=16677 dropped=2 errors=0 invalid-input=0`。
+- 用户实机观感：大波浪消失，画面达到目标观感的约 70%；剩余差距在高速转动新露出区域、遮挡边缘与 `/4` 光流场细节。
+- `NRCadence=1` 实测出现大面积波浪状扭曲，已从发布路径移除；发布默认固定 `NRCadence=3`。
 
-## 依赖
+## 项目借鉴
 
-- `nvngx_dlssnr.dll` ≥ 310.9.16（大小网络选择必需）
-- `nvngx_dlssg.dll` ≥ 310.9.16（帧生成）
-- 安装布局与 2.1 相同：DLL 放游戏 exe 同级 `mgpu` 子目录，详见 INSTALL.md。
+- MGPU／Neural Coprocessor 0.6.0（Marcelo Guibout，MIT）
+- Prism NR（ChefZC／ChefDavid0815，MIT）
+- LumeniteFX Kernel（Afzaal / Kaidō，AGNYA License Rev 1.4；公开分发修改版前需作者许可）
+- OptiScaler F5 细节复用路线
+- DLSSNR-AMD（双向复用参考）
+- ReShade、Dear ImGui、MinHook、DLSSNR-Cost-Scaler、JetBrains Mono
+
+## 已知限制
+
+- 光流为屏幕空间、`/4` 网格估计，遮挡背后与屏幕外新露出区域无法真实恢复。
+- 不承诺所有游戏无闪烁／无拖影；DLSS FG 自身可能产生果冻、遮挡或小物体伪影。
+- 尚无 GTA6／异环实机验收、PresentMon 独立显示对照、多机型与长时间稳定性记录。
+- 项目不分发 NVIDIA DLL、模型或 SDK 头文件；用户需自备 `nvngx_dlssnr.dll` 与 `nvngx_dlssg.dll`。
+- **鼠标操作 NR 画面**：本版在单显示器默认 `DcompOverlay=1` + `PanelOverPicture=1` 下已可直接用鼠键操作；仅在强制 `DcompOverlay=0` 的独立窗口模式下，手柄辅助操作 NR 画面属于已知机制 bug，推荐游玩支持手柄的游戏或切回 `DcompOverlay=1`。

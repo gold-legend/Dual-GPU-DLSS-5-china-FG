@@ -1,91 +1,61 @@
-# MGPU Prism FG 2.1 实测与验收边界
+# MGPU Prism 2.5（NR杀手）实测与验收边界
 
 ## 测试环境
 
 | 项目 | 记录 |
 |---|---|
-| 游戏 | 《剑星》 |
+| 游戏 | 《白银之城》 |
 | 系统 | Windows 11 |
 | 游戏渲染卡 | NVIDIA RTX 3070 Ti |
 | 神经处理卡 | NVIDIA RTX 5060 Ti |
-| 输出 | 3840×2160，DcompOverlay |
-| 神经路径 | 三遍串行，第三遍作为最终颜色 |
-| 帧生成 | 副卡 DLSS FG，4x |
-| 发布默认 | `Passes=1`、`FrameGen=0`、`FGMulti=2`，不启用 FrameCap |
+| 输出 | 3840×2160，D3D12 |
+| 神经路径 | `Passes=1`、`NRScale=0.51`、`NRCadence=3` |
+| 帧生成 | 副卡 DLSS FG 2x（`FrameGen=4`、`FGX=2`、`FGMulti=2`、`FGPairFlow=1`） |
+| 复用引擎 | `PrismCarry=1`、`PrismStability=0.30`、`PrismSteady=0.50`、`PrismBand=0.06` |
 
-这些是单机、单游戏的开发运行记录，不是跨硬件兼容性证明。用户实机曾使用 30 FPS 测试上限；发布配置不保留该限制。
+这些是单机、单游戏的开发运行记录，不是 GTA6／异环或跨硬件兼容性证明。
 
-## 2.1 优化与分段数据
+## 2.5 实机日志证据
 
-修改前先按每遍拆分 input＋Down、NGX、Fit＋Compose，确认优化目标位于合成段，而不是盲目调整神经遍数或帧生成。随后删除当前无实际消费者的 `CS_Capture`，并将每像素三次 `SkinMask` 计算改为一次计算、三次复用；颜色数学不变。
-
-| 三遍区段 | 优化前 600 帧 | 优化后累计 1200 帧 |
-|---|---:|---:|
-| P1：input＋Down／NGX／Fit＋Compose | 0.089／2.639／0.794 ms | 0.094／2.604／0.776 ms |
-| P2：input＋Down／NGX／Fit＋Compose | 0.047／2.759／0.976 ms | 0.046／2.674／0.907 ms |
-| P3：input＋Down／NGX／Fit＋Compose | 0.059／7.075／2.222 ms | 0.060／6.988／2.124 ms |
-| 三遍 Fit＋Compose 合计 | 3.992 ms | 3.807 ms |
-| 三遍主体合计 | 16.660 ms | 16.273 ms |
-
-三遍合成段合计减少约 **0.185 ms（4.6%）**；三遍主体合计减少约 **0.387 ms**。两轮样本量分别为 600 和累计 1200 帧，场景不完全一致，因此不是严格同帧 A/B，主体差值还包含场景波动，不能直接承诺固定 FPS 提升。
-
-这些数据只覆盖三遍主体；4x 生成与输出另有开销，不应混入 NGX 三遍耗时。优化后的实机画质尚未得到用户明确复验，不能宣称视觉完全一致或闪烁／拖影已修复。
-
-## 2.0 基线的 4x 运行证据
-
-2.0 基线日志持续出现：
+稳定版本运行时 `ReShade.log` 持续记录：
 
 ```text
-requested=4x cap=4x this-group=4x
-generated=...
-presented-gen=...
-presented-real=...
-errors=0
+[MGPU][NRREUSE][LIVE] engine=PRISM captures=5523 composes=10800
+                       cadence=3 since=1 mode=1 blend=0.70 motion=FLOW
+[MGPU][NRREUSE][LIVE] engine=PRISM ... stability=0.30 steady=0.50 band=0.060
+[MGPU][FG] handoffs=16680 generated=16679 presented-gen=16676
+           presented-real=16677 dropped=2 real-fallbacks=0
+           invalid-input=0 busy=0 errors=0 pace=1 phase=75 pair-pairs=16679
+           pair-history-fallback=1 half-ms=5.50; GPU1 imports=0
 ```
 
-一个约 56 秒的连续日志窗口中，handoff 从 4920 增至 6600，呈现计数（真实帧与生成帧合计）从 18738 增至 25394，即约 30 组／秒与约 119 次 Present／秒。这是**日志中的提交速率**，不是独立显示帧率测量。
+- `captures=5523`、`composes=10800`：每次完整 NR 捕获后约 2 次复用合成，比例 1:1.96，符合 `NRCadence=3`。
+- `engine=PRISM`、`motion=FLOW`：复用 warp 使用 GPU1 自算 Lumenite 光流场。
+- FG 2x 路径 `handoffs≈generated≈presented-gen≈presented-real`，`errors=0`、`invalid-input=0`、`real-fallbacks=0`；`dropped=2` 发生在长会话中，不是持续丢帧。
+- `GPU1 imports=0`：该日志窗口内没有额外回传导入。
 
-桥接器还通过 `IDXGISwapChain::GetFrameStatistics` 读取 `DXGI_FRAME_STATISTICS`。多个日志窗口报告了显示帧、`PresentRefreshCount` 与相邻显示帧之间的 vblank 数。例如一个约十秒窗口记录 1200 次 Present、1199 张统计已显示帧和 1653 个 vblank。该内部仪表支持“有生成／真实帧进入显示统计”，但不能替代独立工具的同场景 A/B。
+## 画面观察与已知边界
 
-## PresentMon 尚未完成的原因
+- `NRCadence=3`：用户实机观察大波浪消失，画面达到目标观感的约 **70%**。
+- 剩余差距：高速转动新露出区域、遮挡边缘以及 `/4` 光流场造成的细节锐度；光流是屏幕空间估计，看不到屏幕外几何。
+- `NRCadence=1`（已移除的自适应 cadence1 光流补帧）：连续光流-only 帧缺少完整 NR 锚点，误差累积产生大面积波浪状扭曲，不作为发布配置。
+- 置信度门控变体曾尝试用低置信度像素回退原生画面，但收益不足并已回退；当前发布源码不包含该门控。
 
-使用项目已有 PresentMon 2.6.0，针对游戏 PID 做了三次记录尝试，包括一次完整 60 秒、一次重复 60 秒和一次独立会话的 10 秒校验。三次都报告大量 ETW 事件丢失，并未生成可用 CSV。
+## 历史基线数据（2.0／2.1／2.2）
 
-因此本版不能声称：
+- 2.1 优化三遍 Fit＋Compose 合计由 3.992 ms 降至 3.807 ms（约 0.185 ms，4.6%）；两轮样本 600 与累计 1200 帧，场景不完全一致，不是严格同帧 A/B。
+- 2.2 剑星开发机（4K、三遍 30/30/41、DLSS FG 4x）：日志 `requested=4x`、`errors=0`；真实神经帧 ~28.8 fps，显示约 105 fps（3.6x 有效）；帧间距标准差 2.82 ms。
+- 上述历史数据只代表对应版本与场景，不作为 2.5 跨游戏性能承诺。
 
-- 已由 PresentMon 独立确认 4x 的真实显示帧率；
-- 已完成同场景 FG 开／关的严格 A/B；
-- 实际显示帧率精确等于神经组的四倍；
-- 显示帧间隔、丢帧率或端到端延迟已通过验收。
+## 未完成验收
 
-后续有效对照应分别保存 FG 开启和关闭 CSV，按交换链统计 `MsBetweenDisplayChange`、显示覆盖率和丢帧情况。DcompOverlay 下若只能看到游戏链，应明确写“无法单独跟踪桥接链”，不能用游戏链数据代替神经链结论。
-
-## 画面观察
-
-2.0 基线的用户实测反馈为：静止画面清晰；运动闪烁相较前一版明显减轻，但仍有轻微、频率较快的闪烁。曾出现的拖影漂移不是本版可以宣称普遍消除的功能。
-
-2.1 只针对无效 GPU 工作和重复肤色遮罩计算，不是新的抗闪或抗拖影算法。本记录不把主观单次观察外推成“所有场景无闪烁／无拖影”，也不把 DLSS FG 的果冻或遮挡伪影与神经链拖影混为一谈。
-
-## 构建验证
-
-- 2.1 Release 插件构建成功，版本字符串为 `2.1.0-prism`。
-- CTest：10／10 通过。
-- 神经开关交接与 PX1 抗闪结构的 Python 检查通过，其中 CS_Down、CS_GuidedFit、CS_Compose 编译成功。
-- 优化版已在三遍＋4x 实机路径运行，未见着色器编译、PSO 创建或 NGX EvaluateFeature 错误。
-- 自动测试不包含真实双卡、NGX、DLSSG、屏幕显示、视觉一致性或输入延迟验收。
-- 打包时核对运行包插件与本次 Release 构建的 SHA-256。
-
-## 尚未完成的验收
-
-1. **优化后画质复验**：同机位静态与动态录屏，检查皮肤、文字、粒子、透明物体、快速转身与遮挡区域。
-2. **PresentMon 真实显示对照**：修复 ETW 采样后做同场景开／关记录。
-3. **神经开关实机复验**：反复关闭／开启神经画面，确认不再卡死并正常恢复。
-4. **自定义分辨率上调**：当前仍有失效问题，不能用面板数值代替实际工作尺寸。
-5. **严格性能 A/B**：固定场景、相同样本量，分别记录游戏生产、神经更新、Present 与真实显示 FPS。
-6. **帧间隔与延迟**：不能从总 FPS 推导输入延迟或均匀帧间距。
-7. **长时间稳定性**：覆盖场景切换、菜单、暂停、Alt＋Tab、退出和多次重启。
-8. **多游戏与多硬件**：本记录不能外推到其他显卡组合、分辨率、驱动或游戏。
+1. **GTA6／异环实机验收**：当前验收记录只来自《白银之城》，剑星与异环本地参数仅作配置对照。
+2. **PresentMon 独立显示对照**：历史 2.6.0 采样出现 ETW 事件丢失，无可用 CSV；2.5 尚未补做开／关 A/B。
+3. **长时间稳定性**：多场景切换、菜单、暂停、Alt＋Tab、退出与多次重启仍需覆盖。
+4. **多硬件**：不同显卡组合、驱动、分辨率与游戏引擎未验证。
+5. **输入延迟与帧间隔**：不能从总 FPS 推导输入延迟或均匀帧间距。
+6. **LumeniteFX AGNYA 许可确认**：当前仅内部修改；公开分发修改版前需确认作者许可要求。
 
 ## 社区反馈格式
 
-请附游戏与版本、exe 名称、API、两张显卡、驱动、显示连接、分辨率、遍数、每遍实际网络尺寸、FG 倍率，以及脱敏日志。性能报告应分别给出游戏生产、神经更新、Present 与真实显示 FPS，不要只报告一个总数。
+请附游戏与版本、exe 名称、API、两张显卡、驱动、显示连接、分辨率、`NRCadence`、`Passes`、每遍实际网络尺寸、FG 倍率、`PrismCarry`／`PrismStability`／`PrismSteady`／`PrismBand`，以及脱敏日志。性能报告应分别给出游戏生产、神经更新、Present 与真实显示 FPS，不要只报告一个总数。

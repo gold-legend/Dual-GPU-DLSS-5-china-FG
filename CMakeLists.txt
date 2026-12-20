@@ -71,6 +71,8 @@ add_library(mgpu_bridge SHARED
     src/prism_sync.cpp
     # PWARP: late-frame edit reprojection onto the latest game colour (PrismWarp=1).
     src/prism_warp.cpp
+    # NR frame reuse: anchor-edit + elapsed-frame MV (single operator).
+    src/prism_reuse.cpp
     # PX1: three independent current-frame GuidedFit/Compose instances. The
     # multi-pass wrapper includes prism_x1.cpp with isolated state per pass.
     src/prism_x1_multi.cpp
@@ -96,6 +98,8 @@ add_library(mgpu_bridge SHARED
     src/gpu0_stage.cpp
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp
+    # XeSS-FG 2x on GPU 1 (wraps the HWND bridge swapchain; off unless XeSSFG=1).
+    src/fg_xess.cpp
     # Independent FG-only current/previous frame-pair motion estimation.
     # FGPairFlow defaults ON globally; FGPairFlow=0 opts out explicitly.
     src/fg_pair_flow.cpp
@@ -150,7 +154,7 @@ target_sources(mgpu_bridge PRIVATE src/native_input.cpp src/native_pixels.cpp sr
 target_include_directories(mgpu_bridge PRIVATE
     "ext/reshade/include"
     "third_party/minhook/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../Mgpu-native-input/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgpu_native_input/include"
 )
 
 # ---------------------------------------------------------------------------
@@ -311,7 +315,7 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_native_input_test tests/native_input_test.cpp src/native_input.cpp)
     target_include_directories(mgpu_native_input_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../Mgpu-native-input/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgpu_native_input/include")
     target_compile_definitions(mgpu_native_input_test PRIVATE
         WIN32_LEAN_AND_MEAN NOMINMAX _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR MGPU_NATIVE_INPUT_TEST)
     target_link_libraries(mgpu_native_input_test PRIVATE d3d12)
@@ -320,9 +324,10 @@ if(MGPU_BUILD_TESTS)
         tests/native_pixels_test.cpp src/native_pixels.cpp src/native_input.cpp)
     target_include_directories(mgpu_native_pixels_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../Mgpu-native-input/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mgpu_native_input/include")
     target_compile_definitions(mgpu_native_pixels_test PRIVATE
         WIN32_LEAN_AND_MEAN NOMINMAX _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
     target_link_libraries(mgpu_native_pixels_test PRIVATE d3d12)
     add_test(NAME mgpu_native_pixels_test COMMAND mgpu_native_pixels_test)
 endif()
+

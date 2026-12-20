@@ -1,4 +1,4 @@
-# MGPU Prism FG 2.1 第三方授权说明
+# MGPU Prism 2.5（NR杀手）第三方授权说明
 
 本项目是多个许可组件的组合。项目主体与新增代码沿用 MIT，不表示第三方 SDK、字体、运行库或商标都被重新授权为 MIT。保留原有版权、许可和免责声明，不代表任何原作者或厂商为本分支背书。
 
@@ -12,11 +12,28 @@
 
 Copyright（c）2026 ChefZC，MIT。
 
-本项目使用 Prism NR 的独立面板、调色、PX1 编辑量拟合与角色守护等思路，并在 MGPU 的多遍副卡链上重新适配。它不是 Prism NR 官方双卡版本。
+本项目使用 Prism NR 的独立面板、调色、PX1 编辑量拟合、Carry／landed／Steady／Fill 复用思路与角色守护等部分，并在 MGPU 多遍副卡链上重新适配。它不是 Prism NR 官方双卡版本。
 
 - 来源：[prism-nr](https://github.com/ChefDavid0815/prism-nr)。
 - 许可原文：[licenses/Prism-NR-MIT.txt](licenses/Prism-NR-MIT.txt)。
-- 相关代码：`src/prism_x1.cpp`、`src/prism_x1_multi.cpp`、`src/prism_finish.cpp`、`src/prism_grade.h`、`src/prism_look_hlsl.h`、`src/poverlay.cpp`。
+- 相关代码：`src/prism_x1.cpp`、`src/prism_x1_multi.cpp`、`src/prism_finish.cpp`、`src/prism_grade.h`、`src/prism_look_hlsl.h`、`src/poverlay.cpp`、`src/prism_reuse.cpp`。
+
+## LumeniteFX Kernel（AGNYA License Rev 1.4）
+
+Copyright（C）2025-2026 Afzaal (Kaidō)。AGNYA License Rev 1.4。
+
+2.5 的 GPU1 光流管线参考并移植自 LumeniteFX Kernel 的 Flow 部分（`lumenite_Kernel.fx`，版本 2026.11.15）；我们把 ReShade FX 管线改写为 MGPU Bridge 的 D3D12 compute 着色器，仅作私有修改。AGNYA 许可允许私有修改，但公开分发修改版需要作者许可；发布者在公开发布前应另行确认并取得许可。
+
+- 来源：<https://github.com/umar-afzaal/LumeniteFX>
+- 许可原文：[licenses/LumeniteFX-AGNYA.txt](licenses/LumeniteFX-AGNYA.txt)（完整副本见 <https://github.com/nvb-uy/AGNYA-License>）。
+- 相关代码：`src/prism_reuse.cpp` 中的 Lumenite 光流着色器与资源调度。
+- 本分支不分发 `lumenite_Kernel.fx` 原文件。
+
+## DLSSNR-AMD（实验路径参考）
+
+Copyright（c）mochizuki0323。
+
+`src/prism_bidi.cpp` 的默认调度与着色器模式参考 [DLSSNR-AMD](https://github.com/mochizuki0323/DLSSNR-AMD)（`nr_frame_reuse_d3d12.cpp` 双向两侧复用）。该实验路径默认不启用；若公开发布前需重新评估其许可与署名要求。
 
 ## ReShade
 
@@ -62,10 +79,14 @@ Copyright（C）2009—2017 Tsuda Kageyu；Hacker Disassembler Engine 部分 Cop
 - 版权与许可原文：[licenses/JetBrainsMono-OFL.txt](licenses/JetBrainsMono-OFL.txt)。
 - 对应文件：`src/font_mono_regular.h`、`src/font_mono_bold.h`。
 
+## XeSS FG 实验路径
+
+`src/fg_xess.cpp` 引用 Intel XeSS SDK 头文件（构建者自备，不随包分发）；默认 `XeSSFG=0` 关闭。对应许可见 [licenses/Intel-XeSS.txt](licenses/Intel-XeSS.txt)。
+
 ## 1.0 历史组件
 
-1.0 曾使用 AMD FidelityFX Optical Flow、Intel XeSS FG／XeLL；2.1 主路径不再编译或分发这些运行组件。对应源码、二进制和说明只保留在 `v1.0.0` 历史标签中，不应把 1.0 的许可或实测描述当成 2.1 的当前依赖与结论。
+1.0 曾使用 AMD FidelityFX Optical Flow、Intel XeSS FG／XeLL；2.5 主路径不使用这些运行组件。对应源码、二进制和说明只保留在 `v1.0.0` 历史标签中，不应把 1.0 的许可或实测描述当成 2.5 的当前依赖与结论。
 
 ## 游戏名称与运行记录
 
-文档中的《剑星》仅用于说明本机运行状态，游戏画面和名称的权利属于原权利人。2.1 发布文档不附带新的游戏截图，也不把单次日志截面作为厂商认可的性能宣传。
+文档中的《白银之城》《剑星》《异环》《GTA6》仅用于说明适配目标与本地运行状态，游戏画面和名称的权利属于原权利人。2.5 发布文档不附带新的游戏截图，也不把单次日志截面作为厂商认可的性能宣传。

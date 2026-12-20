@@ -1,8 +1,8 @@
-# MGPU Prism FG 2.1 中文安装与排障指南
+# MGPU Prism 2.5（NR杀手）中文安装与排障指南
 
 ## 一、安装前
 
-这是实验性 ReShade add-on，不是独立启动器，也不替代游戏自己的 DLSS 超分。2.1 的实机重点是 D3D12 双卡，不代表所有 D3D11／D3D12 游戏都已兼容。
+这是实验性 ReShade add-on，不是独立启动器，也不替代游戏自己的 DLSS 超分。2.5 的实机重点是 D3D12 双卡，不代表所有 D3D11／D3D12 游戏都已兼容。
 
 1. 备份游戏目录内已有注入与配置。
 2. 不要混装另一条神经处理路径，不要同时开启游戏自身帧生成。
@@ -38,36 +38,47 @@
 - 随包 `ReShade2.ini` 是副卡运行时配置，保持 `PresetPath=.\gpu1.ini`；它不能替代游戏端的深度 tap 配置。
 - `gpu1.ini` 是副卡运行时的独立预设，避免重复执行游戏端效果。
 
-## 三、默认配置与启用 4x
+## 三、默认配置与 Prism 2.5 关键键
 
-发布默认采用较保守的起点：
+运行包默认 `mgpu.ini` 基于《白银之城》已验证快照，启用：
 
 ```ini
-Neural=1
+Depth=1
+MVec=3
+DepthInverted=1
 Passes=1
-FrameGen=0
-FGMulti=2
-; FrameCap 未启用，即不添加插件帧率上限
-```
-
-在独立 Prism 面板中可调整遍数、每遍网络与分辨率、强度、风格以及 DLSS FG 2x／4x。**修改 FrameGen 或 FGMulti 后必须完整退出并重启游戏。** 面板写入配置不代表运行中的 NGX／DLSSG 代理已经重建。
-
-若手工编辑 `mgpu.ini`：
-
-```ini
-Passes=3
+NRScale=0.51
+DcompOverlay=1
+PanelOverPicture=1
+NRCadence=3
+PrismCarry=1
+PrismStability=0.30
+PrismSteady=0.50
+PrismBand=0.06
 FrameGen=4
-FGMulti=4
+FGX=2
+FGMulti=2
+FGPairFlow=1
+FGRealMV=1
 ```
 
-这是启用三遍与 4x 的功能配置，不是对任意硬件的性能承诺。首次排障应先使用一遍、FG 关闭，确认基础链路后再逐项开启。
+- `NRCadence=3` 是稳定默认（1 帧完整 NR + 2 帧光流复用）；**不要改成 1**，连续光流-only 帧会累积误差产生大面积波浪。
+- `PrismCarry=1` 启用 Prism Carry v2 两段式落地与 GPU1 Lumenite 光流；关闭后回退传统 F5 复用路径。
+- `FrameGen=4` 需要 `mgpu\nvngx_dlssg.dll`。没有该模块或想先排障时设 `FrameGen=0` 并重启。
+- 如需直接应用对应游戏配置，把 `configs/` 下目标文件复制为 exe 旁 `mgpu.ini`：
+  - `configs/silver-palace.ini`：《白银之城》2.5 验收快照
+  - `configs/stellar-blade.ini`：《剑星》本地对照
+  - `configs/yihuan.ini`：《异环》本地对照
+
+**修改 `FrameGen`、`FGMulti`、`FGX` 或 NR 网络后必须完整退出并重启游戏。** 面板写入配置不代表运行中的 NGX／DLSSG 代理已经重建。
 
 ## 四、启动与面板
 
 1. 完整退出游戏及其他大型 GPU 负载。
 2. 启动游戏，等待神经画面出现；首次建立资源和编译着色器可能较慢。
-3. 按小键盘 `*` 打开独立 Prism 面板；方向键调整，Tab 翻页，Enter 进入自定义调色台。
-4. 先确认两张显卡分配、输出尺寸、神经更新和 DLSS FG 状态，再继续修改画质参数。
+3. **DcompOverlay=1 输入说明**：单显示器默认使用 `DcompOverlay=1` + `PanelOverPicture=1`，神经画面叠加在游戏自身窗口，游戏原生接收鼠标和键盘，面板可用鼠标操作。若强制改成 `DcompOverlay=0` 的独立窗口模式，鼠标可能无法操作 NR 画面，此时需要手柄辅助操作（属于机制 bug，推荐玩支持手柄的游戏）。
+3. 按小键盘 `*` 打开独立 Prism 面板；方向键调整，Tab 翻页，Enter 进入自定义调色台。面板标题应为 `MGPU Prism 2.5（NR杀手）`。
+4. 先确认两张显卡分配、输出尺寸、神经更新、`NRCadence` 与 DLSS FG 状态，再继续修改画质参数。
 5. 如果键盘没有小键盘，在 `mgpu_panel.ini` 中设置：
 
 ```ini
@@ -79,13 +90,15 @@ OverlayKey=F8
 
 ## 五、画面与性能设置
 
-- **遍数**：每增加一遍都会增加真实神经求值成本；三遍与一遍 FPS 相同不应被当成正常现象忽略。
+- **NR 节奏**：推荐 `NRCadence=3`；`NRCadence=2` 可作对照；不要用 1。
+- **Prism Carry**：`PrismCarry=1`；`PrismStability` 控制 carry 扩散，`PrismSteady`／`PrismBand` 控制完整帧窄带，默认 0.30／0.50／0.06。
+- **遍数**：每增加一遍都会增加真实神经求值成本；`Passes=1` 为发布快照，三遍可手工配置但需自行验证。
 - **网络模型**：Light-FP8 通常更快，Full-FP8 更耗费副卡；可用模型取决于用户自备的 DLSS NR 版本。
-- **每遍网络分辨率**：降低比例可减少求值成本。当前向上调节存在已知失效问题，不要把滑块数字单独当成实际工作尺寸。
-- **强度与风格**：更强不代表更稳定。出现色偏、黑雾或过度编辑时先恢复默认，不要同时调整多个参数。
+- **每遍网络分辨率**：降低比例可减少求值成本；当前向上调节存在已知失效问题，不要把滑块数字单独当成实际工作尺寸。
+- **强度与风格**：更强不代表更稳定。出现色偏、黑雾或过度编辑时先恢复默认。
 - **角色守护**：用于角色与肤色区域的保护，不等于 NVIDIA 自动人脸遮罩，也不是通用抗拖影开关。
-- **DLSS FG 2x／4x**：4x 表示每组三张生成帧加一张真实帧的目标路径；显示刷新率、输入缺失和回退都会影响最终上屏。
-- **FrameCap**：只限制游戏侧 Present，不会提高神经求值速度。发布默认不启用。
+- **DLSS FG 2x／4x**：2x 每组一张生成帧，4x 每组三张生成帧加一张真实帧；显示刷新率、输入缺失和回退都会影响最终上屏。
+- **实验选项**：`XeSSFG=1` 的 XeSS FG 2x 与 `PrismBidi` 双向复用默认关闭，不属于本次稳定验收路径。
 
 ## 六、常见问题
 
@@ -100,39 +113,29 @@ OverlayKey=F8
 5. 游戏是否提供了可识别的 DLSS／NGX 输入；
 6. `ReShade.log` 中的 NGX、资源创建和 Arm 错误。
 
+### 画面出现大面积波浪或扭曲
+
+1. 检查 `mgpu.ini` 的 `NRCadence` 是否为 3；
+2. 确认不是旧版自适应 cadence1 光流补帧 DLL；
+3. 查看日志 `[MGPU][NRREUSE][LIVE]` 应为 `engine=PRISM cadence=3 motion=FLOW`；
+4. 若仍有问题，先复制保存的 `stable_lumenite_v3_70pct` 参数／备份或改用 `configs/silver-palace.ini`。
+
 ### DLSS FG 没有启动
 
 1. 确认 `mgpu/nvngx_dlssg.dll` 存在且与当前驱动、显卡兼容。
 2. 修改开关或倍率后必须完整重启。
 3. 关闭游戏自身 FG 和其他神经插件。
-4. 查看 `[MGPU][FG]` 的 `requested`、`cap`、`this-group`、`generated`、`presented-gen`、`invalid-input` 与 `errors`。
-5. `generated` 只证明生成调用产出，`presented-gen` 只证明 Present 提交；真实显示对照还需 PresentMon 的显示事件或等效测量。
+4. 查看 `[MGPU][FG]` 的 `requested`、`generated`、`presented-gen`、`invalid-input` 与 `errors`。
+5. `generated` 只证明生成调用产出，`presented-gen` 只证明 Present 提交；真实显示对照还需 PresentMon 或等效测量。
 
-### 关闭神经画面后卡住
+### 高转动边缘拖影／细节不足
 
-2.1 已加入 FG pacing 与主 worker 的交接修复，并通过自动测试，但仍待完整实机复验。遇到问题时先正常退出游戏，保留日志，不要继续反复切换开关。
+这是当前光流 `/4` 网格和屏幕空间估计的边界：遮挡背后与屏幕外新露出区域无法恢复。`NRCadence=3` 已把误差限制在 1–2 个复用帧内；继续调低 cadence 或强行增加光流覆盖会引入大波浪，不建议。
 
-### 运动闪烁、拖影或 FG 伪影
+## 七、日志观察点
 
-1. 先关闭 FG 并重启，区分神经链与插帧问题。
-2. 回到一遍，判断问题是否随额外神经遍数出现。
-3. 恢复默认调色与角色守护，排除过强编辑。
-4. 不要在同一轮同时修改运动向量、分辨率、强度和帧率上限。
-5. 当前版本仍可能有轻微快速运动闪烁；不能承诺零拖影或零伪影。
-
-### 分辨率或画面比例异常
-
-正常退出游戏，恢复游戏原生显示设置后重启。不要在 Armed 状态修改游戏分辨率、DLSS 模式或会重建交换链的选项。
-
-## 七、卸载
-
-完整退出游戏，移走 `nvngx.dll_mgpu_bridge.addon64` 即可停用本插件。按需要移除随包配置和 `mgpu_depth_tap.fx`；不要删除游戏自身文件。用户自备的 NVIDIA 模块与 ReShade 是否保留，由其他程序的需求决定。
-
-## 八、反馈时附带
-
-- 游戏与版本、exe 名称、D3D11／D3D12；
-- 两张显卡型号、驱动版本与显示器连接方式；
-- 输出分辨率、遍数、每遍网络尺寸与 FG 倍率；
-- 游戏生产、神经更新、Present 与真实显示帧率，分别记录；
-- 问题发生前是否切换过神经开关、分辨率或 DLSS；
-- 脱敏后的 `ReShade.log` 关键片段与复现步骤。
+- `[MGPU][NRREUSE][LIVE] engine=PRISM ... cadence=3 ... motion=FLOW`
+- `[MGPU][NRREUSE][LIVE] ... stability=0.30 steady=0.50 band=0.060`
+- `[MGPU][FG] handoffs=... generated=... presented-gen=... presented-real=... errors=0`
+- `[MGPU][P7.2] mgpu.ini read from ...`：确认读取的是正确目录下的配置
+- `[MGPU][R53] ... TAP = ON`：确认游戏端深度 tap 已加载
