@@ -34,7 +34,9 @@ uint64_t bind_color(uint64_t current, uint64_t previous, uint64_t seal_qpc);
 
 // Official 0.6.0 call site: final colour is UNORDERED_ACCESS; MV/depth are
 // still NON_PIXEL_SHADER_RESOURCE and belong to this same neural frame.
-void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
+// Returns true only when this real neural frame was accepted into a set (so
+// the caller can advance its elapsed-frame anchor, like XeSS).
+bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
             ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el,
             uint64_t game_frame);
 

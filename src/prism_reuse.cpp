@@ -1,0 +1,1967 @@
+// NR detail reuse (OptiScaler F5 style) using the stable 69A70CC5 shader.
+// Supports cadence 2 (1 full NR + 1 reuse) and cadence 3 (1 full + 2 reuse).
+#include "prism_reuse.hpp"
+#include <d3dcompiler.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include "diag.hpp"
+
+namespace mgpu::reuse {
+namespace {
+std::atomic<bool> g_active{false};
+ID3D12Device *g_dev=nullptr; ID3D12RootSignature *g_rs=nullptr; ID3D12PipelineState *g_pso=nullptr;
+ID3D12PipelineState *g_pso_prism=nullptr;
+bool g_prism=false, g_landed_valid=false;
+float g_p_stability=0.30f, g_p_steady=0.50f, g_p_band=0.06f;
+ID3D12DescriptorHeap *g_heap=nullptr; ID3D12Resource *g_out=nullptr;
+ID3D12Resource *g_edit[2]={}; ID3D12Resource *g_guide[2]={}; ID3D12Resource *g_shown[2]={};
+ID3D12Resource *g_warpL[2]={};
+// Lumenite-style optical flow ladder: 0=/128 1=/64 2=/32 3=/16 4=/8, final /4 output.
+constexpr int kFL=5;
+constexpr unsigned kFlGroups=48;
+unsigned g_fl_grp_off=0;
+ID3D12Resource *g_fl_luma[2][kFL]={}; ID3D12Resource *g_fl_raw[kFL]={}; ID3D12Resource *g_fl_filt[kFL]={};
+ID3D12Resource *g_fl_atmp=nullptr; ID3D12Resource *g_fl_fin8=nullptr;
+ID3D12Resource *g_flow_out[2]={}; ID3D12Resource *g_flow_conf[2]={};
+unsigned g_fl_lw[kFL]={},g_fl_lh[kFL]={},g_ow=0,g_oh=0,g_fl_cur_luma=0,g_fl_cur_out=0; bool g_fl_have_prev=false;
+// resource state: 0=UNORDERED_ACCESS, 1=NON_PIXEL_SHADER_RESOURCE
+unsigned char g_st_luma[2][kFL]={}, g_st_raw[kFL]={}, g_st_filt[kFL]={}, g_st_atmp=0, g_st_fin8=0, g_st_conf[2]={}, g_st_out[2]={};
+ID3D12PipelineState *g_pso_fl_luma=nullptr; ID3D12PipelineState *g_pso_fl_coarse=nullptr; ID3D12PipelineState *g_pso_fl_up=nullptr;
+ID3D12PipelineState *g_pso_fl_med=nullptr; ID3D12PipelineState *g_pso_fl_conf=nullptr; ID3D12PipelineState *g_pso_fl_atr=nullptr; ID3D12PipelineState *g_pso_fl_fin=nullptr;
+ID3D12Resource *g_drop=nullptr; ID3D12Resource *g_drop_rb=nullptr;
+ID3D12DescriptorHeap *g_fl_heap=nullptr;
+ID3D12Resource *g_mv_acc[2]={}; ID3D12Resource *g_mv_out=nullptr;
+bool g_srv_edit[2]={}, g_srv_guide[2]={}, g_srv_shown[2]={}, g_srv_warpL[2]={}, g_out_srv=false;
+bool g_landed_pending=false; unsigned g_lcur=0;
+bool g_mv_acc_srv[2]={}, g_mv_out_srv=false;
+UINT g_inc=0; unsigned g_w=0,g_h=0; DXGI_FORMAT g_fmt=DXGI_FORMAT_UNKNOWN;
+unsigned g_mv_w=0,g_mv_h=0; DXGI_FORMAT g_mv_fmt=DXGI_FORMAT_UNKNOWN;
+unsigned g_mv_cur=0; bool g_mv_have=false, g_mv_composed=false; unsigned g_mv_run=0;
+bool g_hold=false; float g_guard_max=0.10f, g_last_share=-1.0f;
+double g_guard_calm=0.0; std::chrono::steady_clock::time_point g_guard_time{};
+unsigned long long g_guard_reads=0;
+unsigned g_cur=0; bool g_valid=false; unsigned g_since_capture=0; unsigned g_last_kind=0; unsigned g_cadence=3u;
+unsigned long long g_captures=0,g_composes=0,g_mv_ops=0,g_mv_composes=0;
+float g_depth_tol=0.051f, g_colour_tol=0.25f, g_steady=0.0f;
+constexpr UINT kSrv=8, kUav=6, kSlots=kSrv+kUav;
+
+struct consts_t {
+    unsigned w,h,mw,mh;
+    unsigned dw,dh,history,depth_valid;
+    float mvx,mvy,depth_tol,colour_tol;
+    unsigned depth_inv,mode,have_shown,pad0;
+    float spread_amount,f0,f1,f2;
+};
+static_assert(sizeof(consts_t)==20*4,"20 root constants");
+
+const char kShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float4> gBase : register(t0);
+Texture2D<float4> gPrevEditOrNeural : register(t1);
+Texture2D<float4> gPrevGuide : register(t2);
+Texture2D<float4> gMotion : register(t3);
+Texture2D<float4> gDepth : register(t4);
+Texture2D<float4> gPrevShown : register(t5);
+Texture2D<float4> gMvPrev : register(t6);
+RWTexture2D<float4> gOut : register(u0);
+RWTexture2D<float4> gOutEdit : register(u1);
+RWTexture2D<float4> gOutGuide : register(u2);
+RWTexture2D<float4> gOutShown : register(u3);
+RWStructuredBuffer<uint> gDrop : register(u4);
+RWTexture2D<float4> gOutMv : register(u5);
+
+float3 Dec(float3 c)
+{
+  c = max(c, 0.0);
+  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+float3 Enc(float3 c)
+{
+  c = max(c, 0.0);
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float LogLuma(float3 c) { return log2(max(Luma(c), 1e-4)); }
+float LinDepth(float d)
+{
+  return gDepthInv != 0 ? 1.0 / max(d, 1e-7) : 1.0 / max(1.0 - d, 1e-7);
+}
+float RelDepth(float a, float b) { return abs(a - b) / max(min(a, b), 1e-7); }
+float Outside(float v, float lo, float hi) { return max(max(lo - v, v - hi), 0.0); }
+int2 ClampPx(int2 p) { return clamp(p, int2(0, 0), int2(gW, gH) - int2(1, 1)); }
+int2 DepthPx(float2 uv)
+{
+  return clamp(int2(uv * float2(gDW, gDH)), int2(0, 0), int2(gDW, gDH) - int2(1, 1));
+}
+int2 MotionPx(float2 uv)
+{
+  return clamp(int2(uv * float2(gMW, gMH)), int2(0, 0), int2(gMW, gMH) - int2(1, 1));
+}
+float CurrentDepth(float2 uv)
+{
+  return gDepthValid != 0 ? LinDepth(gDepth.Load(int3(DepthPx(uv), 0)).r) : 1.0;
+}
+float2 MotionUv(float2 uv)
+{
+  float2 mv = float2(0.0, 0.0);
+  if (gDepthValid == 0)
+  {
+    mv = gMotion.Load(int3(MotionPx(uv), 0)).xy;
+  }
+  else
+  {
+    const int2 centre = DepthPx(uv);
+    int2 best = centre;
+    float nearD = 3.4e38;
+    [unroll] for (int y = -1; y <= 1; ++y)
+    {
+      [unroll] for (int x = -1; x <= 1; ++x)
+      {
+        int2 p = clamp(centre + int2(x, y), int2(0, 0), int2(gDW, gDH) - int2(1, 1));
+        float d = LinDepth(gDepth.Load(int3(p, 0)).r);
+        if (d < nearD) { nearD = d; best = p; }
+      }
+    }
+    float2 bestUv = (float2(best) + 0.5) / float2(gDW, gDH);
+    mv = gMotion.Load(int3(MotionPx(bestUv), 0)).xy;
+  }
+  return mv * float2(gMvX, gMvY) / float2(gW, gH);
+}
+
+struct Warped
+{
+  float3 norm; // edit value when fully trusted, clamped
+  float trust; // 0..1 effective trust (own + fill)
+  float movedTrust; // own moved trust BEFORE Fill: 1 - this is F5's dropped share
+};
+
+// Move the saved edit from previousUv here and validate it with depth, colour
+// and motion. A movement contribution is NEVER shown at a weight larger than
+// its trust: own edit * trust, plus trusted same-surface neighbours where the
+// moved edit was dropped (F5 Fill).
+Warped WarpEdit(int2 p, float2 uv, float2 q, float curD, float yLo, float yHi, bool fromShown)
+{
+  Warped r;
+  r.norm = float3(0.0, 0.0, 0.0);
+  r.trust = 0.0;
+  r.movedTrust = 0.0;
+  if (gHistory == 0) return r;
+  bool onScreen = all(q >= 0.0) && all(q <= 1.0);
+  if (!onScreen) return r;
+
+  float2 hp = q * float2(gW, gH) - 0.5;
+  int2 h0 = int2(floor(hp));
+  float2 hf = hp - floor(hp);
+  float3 sum = float3(0.0, 0.0, 0.0);
+  float wsum = 0.0;
+  [unroll] for (int k = 0; k < 4; ++k)
+  {
+    int2 o = int2(k & 1, k >> 1);
+    int2 t = ClampPx(h0 + o);
+    float wb = (o.x ? hf.x : 1.0 - hf.x) * (o.y ? hf.y : 1.0 - hf.y);
+    float2 g = gPrevGuide.Load(int3(t, 0)).rg;
+    float4 he = fromShown ? gPrevShown.Load(int3(t, 0)) : gPrevEditOrNeural.Load(int3(t, 0));
+    float wd = gDepthValid != 0
+        ? saturate((2.0 * gDepthTol - RelDepth(g.x, curD)) / max(gDepthTol, 1e-5)) : 1.0;
+    float outside = Outside(g.y, yLo, yHi);
+    float wc = saturate((gColourTol - outside) / max(0.5 * gColourTol, 1e-4));
+    float w = wb * wd * wc * saturate(he.a);
+    sum += he.rgb * w;
+    wsum += w;
+  }
+  float trust = saturate(wsum);
+  float3 own = wsum > 1e-4 ? sum / wsum : float3(0.0, 0.0, 0.0);
+  own = clamp(own, -65504.0, 65504.0);
+
+  float3 norm = own;
+  float totalTrust = trust;
+  if (trust < 0.999)
+  {
+    // F5 Fill: 16 golden-angle taps on the same surface around this pixel.
+    float scale = clamp(sqrt((float)gW * (float)gH / (1920.0 * 1080.0)), 0.5, 2.0);
+    float radiusMax = 24.0 * scale;
+    float fillTol = 3.0 * gDepthTol;
+    float3 fillSum = float3(0.0, 0.0, 0.0);
+    float fillW = 0.0;
+    [unroll] for (int k = 0; k < 16; ++k)
+    {
+      float r = lerp(2.0, radiusMax, sqrt((k + 0.5) / 16.0));
+      float a = 2.39996323 * k;
+      int2 t = ClampPx(p + int2(round(r * float2(cos(a), sin(a)))));
+      float4 he = fromShown ? gPrevShown.Load(int3(t, 0)) : gPrevEditOrNeural.Load(int3(t, 0));
+      float ta = saturate(he.a);
+      if (ta <= 0.0) continue;
+      float dw = 1.0;
+      if (gDepthValid != 0)
+      {
+        float2 g = gPrevGuide.Load(int3(t, 0)).rg;
+        dw = 1.0 - smoothstep(fillTol, 2.0 * fillTol, RelDepth(g.x, curD));
+      }
+      float w = ta * dw;
+      fillSum += he.rgb * w;
+      fillW += w;
+    }
+    float cov = saturate(fillW / 2.0);
+    float fillAmt = (1.0 - trust) * cov;
+    if (fillAmt > 0.0 && fillW > 1e-4)
+    {
+      float3 fill = clamp(fillSum / fillW, -65504.0, 65504.0);
+      norm = own * trust + fill * fillAmt;
+      totalTrust = trust + fillAmt;
+      if (totalTrust > 1e-4) norm /= totalTrust;
+    }
+    else
+    {
+      norm = own;
+      totalTrust = trust;
+    }
+  }
+  r.norm = clamp(norm, -65504.0, 65504.0);
+  r.trust = saturate(totalTrust);
+  r.movedTrust = trust;
+  return r;
+}
+
+groupshared uint s_drop;
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID)
+{
+  // F5 ComposeMotion passes: mode 2 = save current MV, 3 = accumulate onto
+  // previous saved MV at the current vector's source, 4 = full-frame compose
+  // (current + accumulated saved). Kept in the same PSO/shader.
+  if (gMode >= 2u)
+  {
+    if (id.x < gMW && id.y < gMH)
+    {
+      int2 mp = int2(id.xy);
+      float2 raw = gMotion.Load(int3(mp, 0)).xy;
+      bool rv = (raw.x == raw.x) && (raw.y == raw.y) && abs(raw.x) < 1e20 && abs(raw.y) < 1e20;
+      if (!rv) raw = float2(0.0, 0.0);
+      float2 o = raw;
+      if (gMode >= 3u)
+      {
+        float2 uv = (float2(mp) + 0.5) / float2(gMW, gMH);
+        float2 disp = raw * float2(gMvX, gMvY) / float2(gW, gH);
+        float2 q = clamp(uv + disp, float2(0.0, 0.0), float2(1.0, 1.0));
+        int2 sp = clamp(int2(q * float2(gMW, gMH)), int2(0, 0), int2(gMW, gMH) - int2(1, 1));
+        float2 prior = gMvPrev.Load(int3(sp, 0)).xy;
+        bool pv = (prior.x == prior.x) && (prior.y == prior.y) && abs(prior.x) < 1e20 && abs(prior.y) < 1e20;
+        if (pv)
+        {
+          float2 sum = raw + prior;
+          float2 sd = sum * float2(gMvX, gMvY) / float2(gW, gH);
+          if (abs(sd.x) <= 1.0 && abs(sd.y) <= 1.0) o = sum;
+        }
+      }
+      gOutMv[mp] = float4(o, 0.0, 0.0);
+    }
+    return;
+  }
+  if (tid.x == 0 && tid.y == 0 && tid.z == 0) s_drop = 0;
+  GroupMemoryBarrierWithGroupSync();
+  uint drop_local = 0;
+  if (id.x < gW && id.y < gH)
+  {
+    int2 p = int2(id.xy);
+    float2 uv = (float2(p) + 0.5) / float2(gW, gH);
+    float3 base = Dec(max(gBase.Load(int3(p, 0)).rgb, 0.0));
+    float curD = CurrentDepth(uv);
+    float2 guide = float2(curD, LogLuma(base));
+
+    float3 newNorm = float3(0.0, 0.0, 0.0);
+    float newTrust = 0.0;
+    if (gMode == 0)
+    {
+      // Full NR frame: F5 additive detail = neural_linear - base_linear.
+      float3 n = Dec(max(gPrevEditOrNeural.Load(int3(p, 0)).rgb, 0.0));
+      float by = Luma(base), ny = Luma(n);
+      float ok = (by > 8.0 / 512.0 && ny < 0.05 * by) ? 0.0 : 1.0;
+      float3 e = clamp(n - base, -65504.0, 65504.0);
+      if (ok < 0.5) e = float3(0.0, 0.0, 0.0);
+      newNorm = clamp(e, -65504.0, 65504.0);
+      newTrust = ok;
+    }
+
+    float2 q = uv;
+    float yLo = 1e9, yHi = -1e9;
+    bool histReady = gHistory != 0;
+    if (histReady)
+    {
+      q = uv + MotionUv(uv);
+      if (gHaveShown != 0)
+      {
+        [unroll] for (int ry = -1; ry <= 1; ++ry)
+        {
+          [unroll] for (int rx = -1; rx <= 1; ++rx)
+          {
+            float cy = LogLuma(Dec(max(gBase.Load(int3(ClampPx(p + int2(rx, ry)), 0)).rgb, 0.0)));
+            yLo = min(yLo, cy);
+            yHi = max(yHi, cy);
+          }
+        }
+      }
+    }
+    float movedTrust = 0.0;
+    if (gMode != 0)
+    {
+      Warped w = WarpEdit(p, uv, q, curD, yLo, yHi, false);
+      newNorm = w.norm;
+      newTrust = w.trust;
+      movedTrust = w.movedTrust;
+    }
+
+    // F5 Spread: spread the full frame's step on the DISPLAY over the 3-frame
+    // cycle. The saved edit above stays unblended; only the shown edit blends.
+    float3 dispEff = newNorm * newTrust;
+    float shownTrust = newTrust;
+    bool steadyOn = false;
+    if (histReady && gHaveShown != 0)
+    {
+      if (gMode == 0)
+      {
+        // Captured frames also measure dropped detail while MotionGuard holds
+        // reuse off (full model every frame): WarpEdit of the previous shown
+        // answer tells how much of this picture had detail to move.
+        Warped ps = WarpEdit(p, uv, q, curD, yLo, yHi, true);
+        movedTrust = ps.movedTrust;
+        float a = saturate(gSpreadAmount) * ps.trust;
+        if (a > 1e-4)
+        {
+          dispEff = lerp(dispEff, ps.norm * ps.trust, a);
+          shownTrust = lerp(newTrust, ps.trust, a);
+        }
+        else if (gF0 > 0.0 && ps.trust > 1e-4)
+        {
+          // F5 Steady (full frames): pull the fresh answer toward the moved
+          // previous detail, with a one-8-bit-step dead zone, so full and
+          // reused frames differ less and the picture does not pump.
+          float amount = saturate(gF0) * ps.trust;
+          float3 estimate = ps.norm * ps.trust;
+          float dead = saturate(gF1);
+          float3 apart = dead > 0.0
+              ? smoothstep(dead, 2.0 * dead, abs(estimate - dispEff)) : float3(1.0, 1.0, 1.0);
+          float3 pull = lerp(float3(ps.trust, ps.trust, ps.trust), float3(amount, amount, amount), apart);
+          dispEff = lerp(dispEff, estimate, pull);
+          steadyOn = true;
+        }
+      }
+      else if (gSpreadAmount > 0.0)
+      {
+        Warped ps = WarpEdit(p, uv, q, curD, yLo, yHi, true);
+        float a = saturate(gSpreadAmount) * ps.trust;
+        if (a > 1e-4)
+        {
+          dispEff = lerp(dispEff, ps.norm * ps.trust, a);
+          shownTrust = lerp(newTrust, ps.trust, a);
+        }
+      }
+    }
+    dispEff = clamp(dispEff, -65504.0, 65504.0);
+    float3 shownNorm = shownTrust > 1e-4 ? clamp(dispEff / shownTrust, -65504.0, 65504.0)
+                                         : float3(0.0, 0.0, 0.0);
+
+    gOutEdit[p] = float4(clamp(steadyOn ? shownNorm : newNorm, -65504.0, 65504.0),
+                         saturate(steadyOn ? shownTrust : newTrust));
+    gOutShown[p] = float4(shownNorm, saturate(shownTrust));
+    gOutGuide[p] = float4(guide, 0.0, 1.0);
+    float3 outLin = max(base + dispEff, 0.0);
+    gOut[p] = float4(Enc(outLin), 1.0);
+
+    drop_local = (uint)(saturate(1.0 - movedTrust) * 1024.0 + 0.5);
+  }
+  InterlockedAdd(s_drop, drop_local);
+  GroupMemoryBarrierWithGroupSync();
+  if (tid.x == 0 && tid.y == 0 && tid.z == 0 && s_drop > 0)
+    InterlockedAdd(gDrop[0], s_drop);
+}
+)SHADER";
+
+// Port of Prism Core 1.5.1 (prism-nr dl-1.10.1) Carry/Fill/Steady:
+//   edit = log2(neural / base) in linear light, applied as base * exp2(edit);
+//   landed edit is kept apart; every reuse frame follows the previous carried
+//   edit and its warp back to the launch frame, resamples the landed edit once
+//   through that warp (depth-checked), and fills holes from same-depth neighbours.
+const char kPrismShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gBlend, gSteadyW, gSteadyBand, gUnused;
+};
+// Mode: 0 launch (carry old landed for display, save new landed, reset in-flight warp),
+//       1 landing (in-flight warp becomes landed warp, blend the landed edit),
+//       2 carry (follow carry + landed warp).
+Texture2D<float4> gBase : register(t0);
+Texture2D<float4> gCarry : register(t1);   // last frame's carried edit + depth
+Texture2D<float4> gLanded : register(t2);  // landed edit + launch depth (old on launch, new on landing)
+Texture2D<float4> gMotion : register(t3);
+Texture2D<float4> gDepth : register(t4);
+Texture2D<float4> gWarp : register(t5);    // last frame's in-flight warp (xy offset, z depth, w valid)
+Texture2D<float4> gWarpL : register(t6);   // last frame's warp to the landed launch frame
+Texture2D<float4> gNeural : register(t7);  // launch only
+RWTexture2D<float4> gOut : register(u0);
+RWTexture2D<float4> gOutCarry : register(u1);
+RWTexture2D<float4> gOutWarp : register(u2);
+RWTexture2D<float4> gOutWarpL : register(u3);
+RWTexture2D<float4> gOutLanded : register(u4);
+
+float3 Dec(float3 c)
+{
+  c = max(c, 0.0);
+  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+float3 Enc(float3 c)
+{
+  c = max(c, 0.0);
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float LinDepth(float d)
+{
+  return gDepthInv != 0 ? 1.0 / max(d, 1e-7) : 1.0 / max(1.0 - d, 1e-7);
+}
+int2 ClampPx(int2 p) { return clamp(p, int2(0, 0), int2(gW, gH) - int2(1, 1)); }
+int2 DepthPx(float2 uv)
+{
+  return clamp(int2(uv * float2(gDW, gDH)), int2(0, 0), int2(gDW, gDH) - int2(1, 1));
+}
+int2 MotionPx(float2 uv)
+{
+  return clamp(int2(uv * float2(gMW, gMH)), int2(0, 0), int2(gMW, gMH) - int2(1, 1));
+}
+float CurrentDepth(float2 uv)
+{
+  if (gDepthValid == 0) return 1.0;
+  return clamp(LinDepth(gDepth.Load(int3(DepthPx(uv), 0)).r), 0.0001, 60000.0);
+}
+float2 MotionUv(float2 uv)
+{
+  float2 mv = float2(0.0, 0.0);
+  if (gDepthValid == 0)
+  {
+    mv = gMotion.Load(int3(MotionPx(uv), 0)).xy;
+  }
+  else
+  {
+    const int2 centre = DepthPx(uv);
+    int2 best = centre;
+    float nearD = 3.4e38;
+    [unroll] for (int y = -1; y <= 1; ++y)
+    {
+      [unroll] for (int x = -1; x <= 1; ++x)
+      {
+        int2 p = clamp(centre + int2(x, y), int2(0, 0), int2(gDW, gDH) - int2(1, 1));
+        float d = LinDepth(gDepth.Load(int3(p, 0)).r);
+        if (d < nearD) { nearD = d; best = p; }
+      }
+    }
+    float2 bestUv = (float2(best) + 0.5) / float2(gDW, gDH);
+    mv = gMotion.Load(int3(MotionPx(bestUv), 0)).xy;
+  }
+  return mv * float2(gMvX, gMvY) / float2(gW, gH);
+}
+float StoredDepth(float a) { return a >= 0.0 ? a : -1.0 - a; }
+
+// Landed edit reached through a warp: 4 bilinear taps, each admitted where the
+// launch depth at the tap matches the surface's launch depth.
+bool SampleLanded(int2 p, float4 w, float3 curBase, out float3 n)
+{
+  n = float3(0.0, 0.0, 0.0);
+  if (w.w < 0.5) return false;
+  const int2 last = int2(gW, gH) - int2(1, 1);
+  const float2 pos = float2(p) + w.xy;
+  const int2 b = int2(floor(pos));
+  const float2 f = pos - float2(b);
+  const float tol = gDepthTol * max(abs(w.z), 1e-4);
+  float nsum = 0.0;
+  [unroll] for (int j = 0; j <= 1; ++j)
+  {
+    [unroll] for (int i = 0; i <= 1; ++i)
+    {
+      const int2 t = clamp(b + int2(i, j), int2(0, 0), last);
+      const float wb = (i ? f.x : 1.0 - f.x) * (j ? f.y : 1.0 - f.y);
+      const float4 le = gLanded.Load(int3(t, 0));
+      const float wt = wb * ((le.a >= 0.0 && abs(le.a - w.z) <= tol) ? 1.0 : 0.0);
+      n += le.rgb * wt; nsum += wt;
+    }
+  }
+  const bool inside = all(pos >= -0.5) && all(pos <= float2(last) + 0.5);
+  if (!inside || nsum <= 1e-3) return false;
+  n /= nsum;
+  return true;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gW || id.y >= gH) return;
+  const int2 p = int2(id.xy);
+  const int2 last = int2(gW, gH) - int2(1, 1);
+  const float2 uv = (float2(p) + 0.5) / float2(gW, gH);
+  const float3 base = Dec(max(gBase.Load(int3(p, 0)).rgb, 0.0));
+  const float curD = CurrentDepth(uv);
+  const float2 mvUv = MotionUv(uv);
+  const float2 mvPx = mvUv * float2(gW, gH);
+  const float tol = gDepthTol * max(abs(curD), 1e-4);
+
+  float3 e = float3(0.0, 0.0, 0.0);
+  float4 warp = float4(0.0, 0.0, curD, 0.0);
+  float4 warpL = float4(0.0, 0.0, curD, 0.0);
+  bool reached = false;
+
+  // Follow last frame's carried edit and both warps.
+  if (gHistory != 0u)
+  {
+    const float2 pos = float2(p) + mvPx;
+    const int2 b = int2(floor(pos));
+    const float2 f = pos - float2(b);
+    float wsum = 0.0, qsum = 0.0, lsum = 0.0;
+    float3 q = float3(0.0, 0.0, 0.0), ql = float3(0.0, 0.0, 0.0);
+    [unroll] for (int j = 0; j <= 1; ++j)
+    {
+      [unroll] for (int i = 0; i <= 1; ++i)
+      {
+        const int2 t = clamp(b + int2(i, j), int2(0, 0), last);
+        const float wb = (i ? f.x : 1.0 - f.x) * (j ? f.y : 1.0 - f.y);
+        const float4 hv = gCarry.Load(int3(t, 0));
+        const bool good = hv.a >= 0.0 && (gDepthValid == 0u || abs(StoredDepth(hv.a) - curD) <= tol);
+        const float wt = wb * (good ? 1.0 : 0.0);
+        e += hv.rgb * wt; wsum += wt;
+        const float4 wp = gWarp.Load(int3(t, 0));
+        const float wq = wt * saturate(wp.w);
+        q += float3(float2(t) + wp.xy, wp.z) * wq; qsum += wq;
+        const float4 wl = gWarpL.Load(int3(t, 0));
+        const float wlq = wt * saturate(wl.w);
+        ql += float3(float2(t) + wl.xy, wl.z) * wlq; lsum += wlq;
+      }
+    }
+    const bool inside = all(pos >= -0.5) && all(pos <= float2(last) + 0.5);
+    reached = inside && wsum > 1e-3;
+    e = reached ? e / wsum : float3(0.0, 0.0, 0.0);
+    warp = (inside && qsum > 1e-3) ? float4(q.xy / qsum - float2(p), q.z / qsum, 1.0)
+                                   : float4(0.0, 0.0, curD, 0.0);
+    warpL = (inside && lsum > 1e-3) ? float4(ql.xy / lsum - float2(p), ql.z / lsum, 1.0)
+                                    : float4(0.0, 0.0, curD, 0.0);
+  }
+
+  // On a landing frame the in-flight warp becomes the landed warp.
+  if (gMode == 1u) warpL = warp;
+
+  // Every frame: sample the landed edit through warpL and blend it with the
+  // carried edit using Stability (Blend = 1 - Stability).
+  float3 n = float3(0.0, 0.0, 0.0);
+  bool haveLanded = false;
+  if (gHaveShown != 0u)
+  {
+    if (SampleLanded(p, warpL, base, n)) haveLanded = true;
+    else
+    {
+      // Prism Fill fallback: when the warp chain cannot reach the launch frame
+      // (broken/out-of-range MV or depth gate), borrow the landed edit on the
+      // same surface from rings 2..32 in last-resort screen space, then keep the
+      // same pixel's landed edit so a cadence 2/3 frame never drops to raw.
+      const float fillTol = 2.0 * gDepthTol * max(abs(curD), 1e-4);
+      static const int kRingF[5] = {2, 4, 8, 16, 32};
+      static const int2 kDirF[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                                    int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1)};
+      [loop] for (uint r = 0; r < 5; ++r)
+      {
+        float3 acc = float3(0.0, 0.0, 0.0);
+        float cnt = 0.0;
+        [unroll] for (int k = 0; k < 8; ++k)
+        {
+          const int2 t = clamp(p + kDirF[k] * kRingF[r], int2(0, 0), last);
+          const float4 le = gLanded.Load(int3(t, 0));
+          if (le.a >= 0.0 && (gDepthValid == 0u || abs(le.a - curD) <= fillTol))
+          { acc += le.rgb; cnt += 1.0; }
+        }
+        if (cnt > 0.0) { n = acc / cnt; haveLanded = true; break; }
+      }
+      if (!haveLanded)
+      {
+        const float4 le = gLanded.Load(int3(p, 0));
+        if (le.a >= 0.0) { n = le.rgb; haveLanded = true; }
+      }
+    }
+  }
+  if (haveLanded)
+  {
+    if (reached) e = lerp(e, n, saturate(gBlend));
+    else { e = n; reached = true; }
+  }
+
+  // On a launch frame the in-flight warp starts here.
+  if (gMode == 0u) warp = float4(0.0, 0.0, curD, 1.0);
+
+  // Newly revealed surfaces: rings 2..32 px, eight directions, same depth.
+  if (!reached && gHistory != 0u)
+  {
+    const float2 pos = float2(p) + mvPx;
+    const float fillTol = 2.0 * gDepthTol * max(abs(curD), 1e-4);
+    static const int kRing[5] = {2, 4, 8, 16, 32};
+    static const int2 kDir[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                                 int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1)};
+    [loop] for (uint r = 0; r < 5; ++r)
+    {
+      float3 acc = float3(0.0, 0.0, 0.0);
+      float3 wacc = float3(0.0, 0.0, 0.0), wlacc = float3(0.0, 0.0, 0.0);
+      float cnt = 0.0, wcnt = 0.0, wlcnt = 0.0;
+      [unroll] for (int k = 0; k < 8; ++k)
+      {
+        const int2 t = clamp(int2(round(pos)) + kDir[k] * kRing[r], int2(0, 0), last);
+        const float4 hv = gCarry.Load(int3(t, 0));
+        if (hv.a >= 0.0 && (gDepthValid == 0u || abs(StoredDepth(hv.a) - curD) <= fillTol))
+        {
+          acc += hv.rgb; cnt += 1.0;
+          const float4 wp = gWarp.Load(int3(t, 0));
+          if (wp.w > 0.5) { wacc += float3(float2(t) + wp.xy, wp.z); wcnt += 1.0; }
+          const float4 wl = gWarpL.Load(int3(t, 0));
+          if (wl.w > 0.5) { wlacc += float3(float2(t) + wl.xy, wl.z); wlcnt += 1.0; }
+        }
+      }
+      if (cnt > 0.0)
+      {
+        e = acc / cnt; reached = true;
+        if (wcnt > 0.0) warp = float4(wacc.xy / wcnt - float2(p), wacc.z / wcnt, 1.0);
+        if (wlcnt > 0.0) warpL = float4(wlacc.xy / wlcnt - float2(p), wlacc.z / wlcnt, 1.0);
+        break;
+      }
+    }
+  }
+
+  // Launch: compute the new landed edit = log2(neural / base), with Prism's
+  // narrow-band Steady against the carried edit, and save it for next frame.
+  if (gMode == 0u)
+  {
+    const float3 neural = Dec(max(gNeural.Load(int3(p, 0)).rgb, 0.0));
+    const float by = Luma(base), ny = Luma(neural);
+    const float ok = (by > 8.0 / 512.0 && ny < 0.05 * by) ? 0.0 : 1.0;
+    float3 ne = clamp(log2(max(neural, 1.0 / 512.0) / max(base, 1.0 / 512.0)), -3.0, 3.0);
+    if (ok < 0.5) ne = float3(0.0, 0.0, 0.0);
+    if (gHistory != 0u && gSteadyW > 0.0)
+    {
+      const float2 pos = float2(p) + mvPx;
+      const int2 b = int2(floor(pos));
+      const float2 f = pos - float2(b);
+      float3 h = float3(0.0, 0.0, 0.0);
+      float ws = 0.0;
+      [unroll] for (int j = 0; j <= 1; ++j)
+      {
+        [unroll] for (int i = 0; i <= 1; ++i)
+        {
+          const int2 t = clamp(b + int2(i, j), int2(0, 0), last);
+          const float4 hv = gCarry.Load(int3(t, 0));
+          const float wt = (i ? f.x : 1.0 - f.x) * (j ? f.y : 1.0 - f.y) *
+              ((hv.a >= 0.0 && (gDepthValid == 0u || abs(StoredDepth(hv.a) - curD) <= tol)) ? 1.0 : 0.0);
+          h += hv.rgb * wt; ws += wt;
+        }
+      }
+      const bool inside = all(pos >= -0.5) && all(pos <= float2(last) + 0.5);
+      if (inside && ws >= 0.5)
+      {
+        const float band = gSteadyBand + 0.15 * abs(Luma(ne));
+        ne += clamp(h / max(ws, 1e-4) - ne, -band, band) * (gSteadyW * ws);
+      }
+    }
+    gOutLanded[p] = float4(ne, curD);
+  }
+
+  // A zero edit over the current base is still a valid carried state: keep its
+  // depth valid so the next landing/carry frame can follow the identity warp
+  // back to this launch frame and sample the landed edit. Marking it -1-curD
+  // drops the warp too, so the landed edit is never reached and the picture
+  // stays raw game colour forever after the first capture.
+  const float dMark = curD;
+  gOutCarry[p] = float4(e, dMark);
+  gOutWarp[p] = warp;
+  gOutWarpL[p] = warpL;
+  const float3 outLin = max(base * exp2(clamp(e, -3.0, 3.0)), 0.0);
+  gOut[p] = float4(Enc(outLin), 1.0);
+})SHADER";
+
+// Optical flow for the Prism reuse path (LumeniteFX Flow port, GPU1 compute):
+// 1/8 luma -> /16 /32 /64 /128 box pyramid; coarse /128 ZMSAD seed search; per level
+// upscale (10-candidate ZMSAD tournament + Lucas-Kanade subpixel) + bilateral median;
+// confidence + two a-trous passes; final bilinear upsample to /4 for Prism.
+// Vectors are full-resolution pixels current->previous.
+const char kFlowLumaShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float4> gSrc : register(t0);
+RWTexture2D<float> gOutLuma : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  if (gMode == 0u)
+  {
+    int x0 = (int)(id.x * gW / gMW);
+    int y0 = (int)(id.y * gH / gMH);
+    int x1 = max(x0 + 1, (int)((id.x + 1u) * gW / gMW));
+    int y1 = max(y0 + 1, (int)((id.y + 1u) * gH / gMH));
+    float3 sum = float3(0.0, 0.0, 0.0);
+    [unroll] for (int j = 0; j < 4; ++j)
+    {
+      [unroll] for (int i = 0; i < 4; ++i)
+      {
+        int2 p = int2(x0 + (x1 - x0) * i / 4, y0 + (y1 - y0) * j / 4);
+        p = clamp(p, int2(0, 0), int2(gW, gH) - int2(1, 1));
+        sum += max(gSrc.Load(int3(p, 0)).rgb, 0.0);
+      }
+    }
+    float y = dot(sum * (1.0 / 16.0), float3(0.2126, 0.7152, 0.0722));
+    gOutLuma[id.xy] = y;
+  }
+  else
+  {
+    int2 s = int2(id.x * 2u, id.y * 2u);
+    int2 last = int2(gDW, gDH) - int2(1, 1);
+    float a = gSrc.Load(int3(clamp(s, int2(0, 0), last), 0)).r;
+    float b = gSrc.Load(int3(clamp(s + int2(1, 0), int2(0, 0), last), 0)).r;
+    float c = gSrc.Load(int3(clamp(s + int2(0, 1), int2(0, 0), last), 0)).r;
+    float d = gSrc.Load(int3(clamp(s + int2(1, 1), int2(0, 0), last), 0)).r;
+    gOutLuma[id.xy] = (a + b + c + d) * 0.25;
+  }
+})SHADER";
+
+const char kFlowCoarseShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float> gCurLuma : register(t0);
+Texture2D<float> gPrevLuma : register(t1);
+Texture2D<float2> gPrevFlow : register(t2);
+Texture2D<float> gDepth : register(t3);
+RWTexture2D<float2> gOut : register(u0);
+float Ld(Texture2D<float> t, int2 p, int2 d)
+{
+  return t.Load(int3(clamp(p, int2(0, 0), d - int2(1, 1)), 0)).r;
+}
+float Zmsad(Texture2D<float> a, Texture2D<float> b, int2 pa, int2 pb, int2 da, int2 db)
+{
+  static const int2 off[9] = { int2(0,3), int2(0,1), int2(-3,0), int2(-1,0), int2(0,0), int2(1,0), int2(3,0), int2(0,-1), int2(0,-3) };
+  float sa[9], sb[9];
+  float ma = 0.0, mb = 0.0;
+  [unroll] for (int i = 0; i < 9; ++i)
+  {
+    sa[i] = Ld(a, pa + off[i], da);
+    sb[i] = Ld(b, pb + off[i], db);
+    ma += sa[i]; mb += sb[i];
+  }
+  ma /= 9.0; mb /= 9.0;
+  float e = 0.0;
+  [unroll] for (int i = 0; i < 9; ++i) e += abs((sa[i] - ma) - (sb[i] - mb));
+  return e / 9.0 + 1e-5;
+}
+float LinD(float d) { return gDepthInv != 0u ? 1.0 / max(d, 1e-7) : 1.0 / max(1.0 - d, 1e-7); }
+float DepthW(int2 cf, int2 pf)
+{
+  if (gDepthValid == 0u) return 1.0;
+  int2 last = int2(gW, gH) - int2(1, 1);
+  float a = LinD(gDepth.Load(int3(clamp(cf, int2(0, 0), last), 0)).r);
+  float b = LinD(gDepth.Load(int3(clamp(pf, int2(0, 0), last), 0)).r);
+  float rel = abs(a - b) / max(min(a, b), 1e-7);
+  return 1.0 - saturate((rel - gDepthTol) / max(gDepthTol, 1e-5));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  int2 ip = int2(id.xy);
+  int2 dims = int2(gMW, gMH);
+  if (gHistory == 0u) { gOut[ip] = float2(0.0, 0.0); return; }
+  float2 dimsf = float2(gMW, gMH);
+  float2 uv = (float2(ip) + 0.5) / dimsf;
+  int pw = max(1, (int)gW / 4), ph = max(1, (int)gH / 4);
+  int2 pp = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - int2(1, 1));
+  float2 prevFull = gPrevFlow.Load(int3(pp, 0)).xy;
+  float2 cell = float2(gW, gH) / dimsf;
+  int2 seedPx = clamp(int2(round(prevFull / cell)), int2(-512, -512), int2(512, 512));
+  float2 fcur = (float2(ip) + 0.5) * cell;
+  float cZero = Zmsad(gCurLuma, gPrevLuma, ip, ip, dims, dims) * (1.0 + 3.0 * (1.0 - DepthW(int2(fcur), int2(fcur))));
+  float2 fseed = (float2(ip + seedPx) + 0.5) * cell;
+  float cPrev = Zmsad(gCurLuma, gPrevLuma, ip, ip + seedPx, dims, dims) * (1.0 + 3.0 * (1.0 - DepthW(int2(fcur), int2(fseed))));
+  int2 seed = (cZero < cPrev) ? int2(0, 0) : seedPx;
+  float minCost = min(cZero, cPrev);
+  int2 best = (cZero < cPrev) ? int2(0, 0) : seedPx;
+  int R = (int)gMvX; R = clamp(R, 1, 5);
+  for (int y = -R; y <= R; ++y)
+  {
+    for (int x = -R; x <= R; ++x)
+    {
+      if (x == 0 && y == 0) continue;
+      int2 d = seed + int2(x, y);
+      float2 fprev = (float2(ip + d) + 0.5) * cell;
+      float cost = Zmsad(gCurLuma, gPrevLuma, ip, ip + d, dims, dims) * (1.0 + 3.0 * (1.0 - DepthW(int2(fcur), int2(fprev))));
+      if (cost < minCost) { minCost = cost; best = d; }
+    }
+  }
+  gOut[ip] = float2(best) * cell;
+})SHADER";
+
+const char kFlowUpscaleShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float> gCurLuma : register(t0);
+Texture2D<float> gPrevLuma : register(t1);
+Texture2D<float2> gCoarse : register(t2);
+Texture2D<float> gDepth : register(t3);
+Texture2D<float2> gPrevFlow : register(t4);
+RWTexture2D<float2> gOut : register(u0);
+float Ld(Texture2D<float> t, int2 p, int2 d)
+{
+  return t.Load(int3(clamp(p, int2(0, 0), d - int2(1, 1)), 0)).r;
+}
+float BilS(Texture2D<float> t, float2 uv, int2 d)
+{
+  float2 u = uv * float2(d) - 0.5;
+  int2 i0 = int2(floor(u));
+  float2 w = saturate(u - float2(i0));
+  float a = Ld(t, i0, d);
+  float b = Ld(t, i0 + int2(1, 0), d);
+  float c = Ld(t, i0 + int2(0, 1), d);
+  float e = Ld(t, i0 + int2(1, 1), d);
+  return lerp(lerp(a, b, w.x), lerp(c, e, w.x), w.y);
+}
+float Zmsad(Texture2D<float> a, Texture2D<float> b, int2 pa, int2 pb, int2 da, int2 db)
+{
+  static const int2 off[9] = { int2(0,3), int2(0,1), int2(-3,0), int2(-1,0), int2(0,0), int2(1,0), int2(3,0), int2(0,-1), int2(0,-3) };
+  float sa[9], sb[9];
+  float ma = 0.0, mb = 0.0;
+  [unroll] for (int i = 0; i < 9; ++i)
+  {
+    sa[i] = Ld(a, pa + off[i], da);
+    sb[i] = Ld(b, pb + off[i], db);
+    ma += sa[i]; mb += sb[i];
+  }
+  ma /= 9.0; mb /= 9.0;
+  float e = 0.0;
+  [unroll] for (int i = 0; i < 9; ++i) e += abs((sa[i] - ma) - (sb[i] - mb));
+  return e / 9.0 + 1e-5;
+}
+float LinD(float d) { return gDepthInv != 0u ? 1.0 / max(d, 1e-7) : 1.0 / max(1.0 - d, 1e-7); }
+float DepthW(int2 cf, int2 pf)
+{
+  if (gDepthValid == 0u) return 1.0;
+  int2 last = int2(gW, gH) - int2(1, 1);
+  float a = LinD(gDepth.Load(int3(clamp(cf, int2(0, 0), last), 0)).r);
+  float b = LinD(gDepth.Load(int3(clamp(pf, int2(0, 0), last), 0)).r);
+  float rel = abs(a - b) / max(min(a, b), 1e-7);
+  return 1.0 - saturate((rel - gDepthTol) / max(gDepthTol, 1e-5));
+}
+float InsideAxis(float coordinate, float margin)
+{
+  return abs(coordinate - 0.5) <= 0.5 - margin ? 1.0 : 0.0;
+}
+float2 LKEigen(float3 m, out float2 axis)
+{
+  float halfSum = 0.5 * (m.x + m.y);
+  float radius  = sqrt(0.25 * (m.x - m.y) * (m.x - m.y) + m.z * m.z);
+  float across  = m.x - m.y;
+  float angle   = 0.5 * atan2(2.0 * m.z, (across == 0.0 && m.z == 0.0) ? 1.0 : across);
+  axis = float2(cos(angle), sin(angle));
+  return float2(halfSum + radius, halfSum - radius);
+}
+float2 LKStep(float2 uv, float2 texel, float2 flow, float2 anchor, float priorWeight, int iterations, int2 dims)
+{
+  static const int window = 6;
+  static const int size = 8;
+  static const float LK_SIGMA = 2.0;
+  static const float LK_BORDER = 2.0;
+  static const float LK_FLOOR = 0.0000007;
+  float middle = 0.5 * float(window + 1);
+  float2 texels = flow / texel;
+  float2 shift = -0.5 * (texels - round(texels)) * texel;
+  float values[64];
+  [unroll] for (int k = 0; k < 64; ++k)
+    values[k] = BilS(gCurLuma, uv + shift + (float2(k % size, k / size) - 0.5 * float(size - 1)) * texel, dims);
+  float sampleWeight[36];
+  [unroll] for (int j = 1; j <= window; ++j)
+  {
+    [unroll] for (int i = 1; i <= window; ++i)
+    {
+      float2 offset = float2(i, j) - middle;
+      float2 at = uv + shift + offset * texel;
+      sampleWeight[(j - 1) * window + i - 1] = exp(-dot(offset, offset) / (2.0 * LK_SIGMA * LK_SIGMA))
+        * InsideAxis(at.x, texel.x * LK_BORDER) * InsideAxis(at.y, texel.y * LK_BORDER);
+    }
+  }
+  float weightSum = 0.0;
+  float2 gradientMean = float2(0.0, 0.0);
+  float3 tensor = float3(0.0, 0.0, 0.0);
+  [unroll] for (int j = 1; j <= window; ++j)
+  {
+    [unroll] for (int i = 1; i <= window; ++i)
+    {
+      float weight = sampleWeight[(j - 1) * window + i - 1];
+      float2 gradient = 0.5 * float2(values[j * size + i + 1] - values[j * size + i - 1],
+                                     values[(j + 1) * size + i] - values[(j - 1) * size + i]);
+      weightSum += weight;
+      gradientMean += weight * gradient;
+      tensor += weight * float3(gradient * gradient, gradient.x * gradient.y);
+    }
+  }
+  weightSum = max(weightSum, 1e-6);
+  gradientMean /= weightSum;
+  tensor = tensor / weightSum - float3(gradientMean * gradientMean, gradientMean.x * gradientMean.y);
+  float2 axis;
+  float2 strength = max(LKEigen(tensor, axis), 0.0);
+  float2 axis2 = float2(-axis.y, axis.x);
+  float prior = priorWeight * strength.x + LK_FLOOR;
+  float2 dataShare = strength / (strength + prior);
+  float2 position = flow / texel;
+  float2 target = anchor / texel;
+  [loop] for (int n = 0; n < iterations; ++n)
+  {
+    float insideX[6], insideY[6];
+    [unroll] for (int k = 1; k <= window; ++k)
+    {
+      float2 at = uv + shift + (position + (float(k) - middle)) * texel;
+      insideX[k - 1] = InsideAxis(at.x, texel.x * LK_BORDER);
+      insideY[k - 1] = InsideAxis(at.y, texel.y * LK_BORDER);
+    }
+    float2 slope = float2(0.0, 0.0);
+    float sampleSum = 0.0;
+    [unroll] for (int j = 1; j <= window; ++j)
+    {
+      [unroll] for (int i = 1; i <= window; ++i)
+      {
+        float2 offset = float2(i, j) - middle;
+        float2 prevUV = uv + shift + (position + offset) * texel;
+        float weight = sampleWeight[(j - 1) * window + i - 1] * insideX[i - 1] * insideY[j - 1];
+        float2 gradient = 0.5 * float2(values[j * size + i + 1] - values[j * size + i - 1],
+                                       values[(j + 1) * size + i] - values[(j - 1) * size + i]) - gradientMean;
+        float error = BilS(gPrevLuma, prevUV, dims) - values[j * size + i];
+        slope += weight * gradient * error;
+        sampleSum += weight;
+      }
+    }
+    slope /= max(sampleSum, 1e-6);
+    float2 dataStep = clamp(float2(dot(slope, axis), dot(slope, axis2)) / max(strength, 1e-12), -1.0, 1.0);
+    float2 priorStep = float2(dot(position - target, axis), dot(position - target, axis2));
+    float2 delta = lerp(priorStep, dataStep, dataShare);
+    position -= delta.x * axis + delta.y * axis2;
+  }
+  return position * texel;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  int2 ip = int2(id.xy);
+  if (gHistory == 0u) { gOut[ip] = float2(0.0, 0.0); return; }
+  int2 dims = int2(gMW, gMH);
+  float2 texel = 1.0 / float2(gMW, gMH);
+  float2 uv = (float2(ip) + 0.5) * texel;
+  int2 cdim = int2(gDW, gDH);
+  int2 c0 = clamp(int2(floor(uv * float2(cdim))), int2(0, 0), cdim - int2(1, 1));
+  float2 cand[10];
+  cand[0] = gCoarse.Load(int3(c0, 0)).xy;
+  cand[1] = gCoarse.Load(int3(clamp(c0 + int2(0, -1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[2] = gCoarse.Load(int3(clamp(c0 + int2(0,  1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[3] = gCoarse.Load(int3(clamp(c0 + int2(-1, 0), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[4] = gCoarse.Load(int3(clamp(c0 + int2( 1, 0), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[5] = gCoarse.Load(int3(clamp(c0 + int2(-1, -1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[6] = gCoarse.Load(int3(clamp(c0 + int2( 1, -1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[7] = gCoarse.Load(int3(clamp(c0 + int2(-1,  1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  cand[8] = gCoarse.Load(int3(clamp(c0 + int2( 1,  1), int2(0, 0), cdim - int2(1, 1)), 0)).xy;
+  int pw = max(1, (int)gW / 4), ph = max(1, (int)gH / 4);
+  int2 pp = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - int2(1, 1));
+  cand[9] = gPrevFlow.Load(int3(pp, 0)).xy;
+  float2 cell = float2(gW, gH) / float2(gMW, gMH);
+  float2 fcur = (float2(ip) + 0.5) * cell;
+  float minCost = 1e9;
+  float2 best = cand[0];
+  [unroll] for (int i = 0; i < 10; ++i)
+  {
+    int2 d = int2(round(cand[i] / cell));
+    float2 fprev = (float2(ip + d) + 0.5) * cell;
+    float cost = Zmsad(gCurLuma, gPrevLuma, ip, ip + d, dims, dims) * (1.0 + 3.0 * (1.0 - DepthW(int2(fcur), int2(fprev))));
+    if (cost < minCost) { minCost = cost; best = cand[i]; }
+  }
+  float2 flowUv = best / float2(gW, gH);
+  float2 refined = LKStep(uv, texel, flowUv, flowUv, 0.02, 2, dims);
+  gOut[ip] = refined * float2(gW, gH);
+})SHADER";
+
+const char kFlowMedianShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float2> gFlow : register(t0);
+Texture2D<float> gCurLuma : register(t1);
+RWTexture2D<float2> gOut : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  int2 ip = int2(id.xy);
+  int2 last = int2(gMW, gMH) - int2(1, 1);
+  float lc = gCurLuma.Load(int3(clamp(ip, int2(0, 0), last), 0)).r;
+  static const int2 D3[9] = {
+    int2(-1,-1), int2(0,-1), int2(1,-1),
+    int2(-1, 0), int2(0, 0), int2(1, 0),
+    int2(-1, 1), int2(0, 1), int2(1, 1)
+  };
+  float2 v[9];
+  uint validCount = 0;
+  [unroll] for (int i = 0; i < 9; ++i)
+  {
+    int2 p = clamp(ip + D3[i], int2(0, 0), last);
+    float ls = gCurLuma.Load(int3(p, 0)).r;
+    bool ok = abs(lc - ls) <= 0.05;
+    v[i] = ok ? gFlow.Load(int3(p, 0)).xy : float2(1e38, 1e38);
+    validCount += ok ? 1u : 0u;
+  }
+  if (validCount < 3u) { gOut[ip] = gFlow.Load(int3(ip, 0)).xy; return; }
+  [unroll] for (int k = 0; k < 5; ++k)
+    [unroll] for (int j = 7; j >= k; --j)
+    {
+      float2 a = v[j];
+      float2 b = v[j + 1];
+      v[j] = min(a, b);
+      v[j + 1] = max(a, b);
+    }
+  uint mid = validCount / 2u;
+  float2 r = v[0];
+  if (mid == 1u) r = v[1];
+  if (mid == 2u) r = v[2];
+  if (mid == 3u) r = v[3];
+  if (mid == 4u) r = v[4];
+  gOut[ip] = r;
+})SHADER";
+
+const char kFlowConfidenceShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float> gCurLuma : register(t0);
+Texture2D<float> gPrevLuma : register(t1);
+Texture2D<float2> gFlow : register(t2);
+Texture2D<float> gPrevConf : register(t3);
+RWTexture2D<float> gOut : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  int2 ip = int2(id.xy);
+  int2 dims = int2(gMW, gMH);
+  int2 last = dims - int2(1, 1);
+  if (gHistory == 0u) { gOut[ip] = 0.0; return; }
+  float2 uv = (float2(ip) + 0.5) / float2(dims);
+  float2 flowPx = gFlow.Load(int3(ip, 0)).xy;
+  float2 prevUV = uv + flowPx / float2(gW, gH);
+  if (prevUV.x < 0.0 || prevUV.y < 0.0 || prevUV.x > 1.0 || prevUV.y > 1.0) { gOut[ip] = 0.0; return; }
+  int2 pip = clamp(int2(floor(prevUV * float2(dims))), int2(0, 0), last);
+  static const int2 offs[5] = { int2(0,1), int2(-1,0), int2(0,0), int2(1,0), int2(0,-1) };
+  float sumX = 0.0, sumX2 = 0.0, sumY = 0.0, sumY2 = 0.0;
+  [unroll] for (int i = 0; i < 5; ++i)
+  {
+    float vc = gCurLuma.Load(int3(clamp(ip + offs[i], int2(0, 0), last), 0)).r;
+    float vp = gPrevLuma.Load(int3(clamp(pip + offs[i], int2(0, 0), last), 0)).r;
+    sumX += vc; sumX2 += vc * vc;
+    sumY += vp; sumY2 += vp * vp;
+  }
+  float varC = max(0.0, sumX2 / 5.0 - (sumX / 5.0) * (sumX / 5.0));
+  float varP = max(0.0, sumY2 / 5.0 - (sumY / 5.0) * (sumY / 5.0));
+  float patternConf = 1.0 - saturate(abs(sqrt(varC) - sqrt(varP)) / (sqrt(varC) + 0.01));
+  float2 fN = gFlow.Load(int3(clamp(ip + int2(0, -1), int2(0, 0), last), 0)).xy;
+  float2 fS = gFlow.Load(int3(clamp(ip + int2(0,  1), int2(0, 0), last), 0)).xy;
+  float2 fE = gFlow.Load(int3(clamp(ip + int2( 1, 0), int2(0, 0), last), 0)).xy;
+  float2 fW = gFlow.Load(int3(clamp(ip + int2(-1, 0), int2(0, 0), last), 0)).xy;
+  float2 avgN = (fN + fS + fE + fW) * 0.25;
+  float magPx = length(flowPx);
+  float spatialDiff = length(flowPx - avgN);
+  float spatialThreshold = magPx * 0.5 + 1.0;
+  float spatialConf = saturate(1.0 - spatialDiff / (spatialThreshold + 1e-5));
+  float lengthConf = (magPx <= 1.0) ? 1.0 : 1.0 / (magPx * 0.05 + 1.0);
+  float currentConf = spatialConf * lengthConf * patternConf;
+  float historyConf = gPrevConf.Load(int3(pip, 0)).r;
+  float alpha = (currentConf < historyConf - 0.05) ? 0.5 : 0.1;
+  gOut[ip] = lerp(historyConf, currentConf, alpha);
+})SHADER";
+
+const char kFlowATrousShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float2> gFlow : register(t0);
+Texture2D<float> gConf : register(t1);
+Texture2D<float> gCurLuma : register(t2);
+Texture2D<float> gDepth : register(t3);
+RWTexture2D<float2> gOut : register(u0);
+float LinD(float d) { return gDepthInv != 0u ? 1.0 / max(d, 1e-7) : 1.0 / max(1.0 - d, 1e-7); }
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  int2 ip = int2(id.xy);
+  int2 dims = int2(gMW, gMH);
+  int2 last = dims - int2(1, 1);
+  int dilation = max(1, (int)gMvX);
+  float2 uv = (float2(ip) + 0.5) / float2(dims);
+  float centerLuma = gCurLuma.Load(int3(ip, 0)).r;
+  float2 centerFlow = gFlow.Load(int3(ip, 0)).xy;
+  float centerConf = max(gConf.Load(int3(ip, 0)).r, 0.01);
+  float centerDepth = 0.0;
+  int2 centerFull = int2(0, 0);
+  if (gDepthValid != 0u)
+  {
+    int2 flast = int2(gW, gH) - int2(1, 1);
+    centerFull = clamp(int2(uv * float2(gW, gH)), int2(0, 0), flast);
+    centerDepth = LinD(gDepth.Load(int3(centerFull, 0)).r);
+  }
+  float2 sum = centerFlow * centerConf;
+  float totalWeight = centerConf;
+  static const int2 offs[8] = { int2(-1,-1), int2(0,-1), int2(1,-1), int2(-1,0), int2(1,0), int2(-1,1), int2(0,1), int2(1,1) };
+  [unroll] for (int i = 0; i < 8; ++i)
+  {
+    int2 q = clamp(ip + offs[i] * dilation, int2(0, 0), last);
+    float2 sFlow = gFlow.Load(int3(q, 0)).xy;
+    float sConf = gConf.Load(int3(q, 0)).r;
+    float confW = pow(max(sConf, 0.0), 3.0);
+    float gate = 1.0;
+    if (gDepthValid != 0u)
+    {
+      int2 flast = int2(gW, gH) - int2(1, 1);
+      float2 quv = (float2(q) + 0.5) / float2(dims);
+      int2 qf = clamp(int2(quv * float2(gW, gH)), int2(0, 0), flast);
+      float sDepth = LinD(gDepth.Load(int3(qf, 0)).r);
+      float rel = abs(centerDepth - sDepth) / max(min(centerDepth, sDepth), 1e-7);
+      gate = (rel < gDepthTol) ? 1.0 : 0.0;
+    }
+    else
+    {
+      float2 dp = sFlow - centerFlow;
+      float raw = exp2(-dot(dp, dp) / (0.25 + 1e-5));
+      gate = lerp(1.0, raw, saturate(centerConf));
+    }
+    float sLuma = gCurLuma.Load(int3(q, 0)).r;
+    float lumaW = saturate(1.0 - abs(centerLuma - sLuma) * 10.0);
+    float w = confW * lumaW * gate;
+    sum += sFlow * w;
+    totalWeight += w;
+  }
+  gOut[ip] = sum / (totalWeight + 1e-5);
+})SHADER";
+
+const char kFlowFinalShader[] = R"SHADER(cbuffer C : register(b0)
+{
+  uint gW, gH, gMW, gMH;
+  uint gDW, gDH, gHistory, gDepthValid;
+  float gMvX, gMvY, gDepthTol, gColourTol;
+  uint gDepthInv, gMode, gHaveShown, gPad0;
+  float gSpreadAmount, gF0, gF1, gF2;
+};
+Texture2D<float2> gFlow8 : register(t0);
+RWTexture2D<float2> gOut : register(u0);
+float2 LdFlow(int2 p)
+{
+  return gFlow8.Load(int3(clamp(p, int2(0, 0), int2(gDW, gDH) - int2(1, 1)), 0)).xy;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= gMW || id.y >= gMH) return;
+  float2 uv = (float2(id.xy) + 0.5) / float2(gMW, gMH);
+  float2 u = uv * float2(gDW, gDH) - 0.5;
+  int2 i0 = int2(floor(u));
+  float2 w = saturate(u - float2(i0));
+  float2 a = LdFlow(i0);
+  float2 b = LdFlow(i0 + int2(1, 0));
+  float2 c = LdFlow(i0 + int2(0, 1));
+  float2 d = LdFlow(i0 + int2(1, 1));
+  gOut[id.xy] = lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
+})SHADER";
+
+void rel(IUnknown *p){ if(p) p->Release(); }
+void barrier(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b){
+    if(!r || a==b) return;
+    D3D12_RESOURCE_BARRIER x{}; x.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; x.Transition.pResource=r;
+    x.Transition.StateBefore=a; x.Transition.StateAfter=b; x.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cl->ResourceBarrier(1,&x);
+}
+D3D12_CPU_DESCRIPTOR_HANDLE cpu_slot(unsigned parity,unsigned slot){
+    D3D12_CPU_DESCRIPTOR_HANDLE h=g_heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr+=(SIZE_T)((parity&1u)*kSlots+slot)*g_inc; return h;
+}
+D3D12_GPU_DESCRIPTOR_HANDLE gpu_slot(unsigned parity,unsigned slot){
+    D3D12_GPU_DESCRIPTOR_HANDLE h=g_heap->GetGPUDescriptorHandleForHeapStart();
+    h.ptr+=(UINT64)((parity&1u)*kSlots+slot)*g_inc; return h;
+}
+void srv(unsigned p,unsigned slot,ID3D12Resource *r,DXGI_FORMAT fmt){
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{}; d.Format=fmt; d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; d.Texture2D.MipLevels=1;
+    g_dev->CreateShaderResourceView(r,&d,cpu_slot(p,slot));
+}
+void uav(unsigned p,unsigned slot,ID3D12Resource *r,DXGI_FORMAT fmt){
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.Format=fmt; d.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+    g_dev->CreateUnorderedAccessView(r,nullptr,&d,cpu_slot(p,kSrv+slot));
+}
+void uav_buffer(unsigned p,unsigned slot,ID3D12Resource *r){
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.Format=DXGI_FORMAT_UNKNOWN; d.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+    d.Buffer.NumElements=8; d.Buffer.StructureByteStride=4;
+    g_dev->CreateUnorderedAccessView(r,nullptr,&d,cpu_slot(p,kSrv+slot));
+}
+D3D12_CPU_DESCRIPTOR_HANDLE fl_cpu_slot(unsigned grp,unsigned slot){
+    D3D12_CPU_DESCRIPTOR_HANDLE h=g_fl_heap->GetCPUDescriptorHandleForHeapStart();
+    unsigned g=((grp*2u+g_fl_grp_off)%kFlGroups);
+    h.ptr+=(SIZE_T)(g*kSlots+slot)*g_inc; return h;
+}
+D3D12_GPU_DESCRIPTOR_HANDLE fl_gpu_slot(unsigned grp,unsigned slot){
+    D3D12_GPU_DESCRIPTOR_HANDLE h=g_fl_heap->GetGPUDescriptorHandleForHeapStart();
+    unsigned g=((grp*2u+g_fl_grp_off)%kFlGroups);
+    h.ptr+=(UINT64)(g*kSlots+slot)*g_inc; return h;
+}
+void fl_srv(unsigned grp,unsigned slot,ID3D12Resource *r,DXGI_FORMAT fmt){
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{}; d.Format=fmt; d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; d.Texture2D.MipLevels=1;
+    g_dev->CreateShaderResourceView(r,&d,fl_cpu_slot(grp,slot));
+}
+void fl_uav(unsigned grp,unsigned slot,ID3D12Resource *r,DXGI_FORMAT fmt){
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.Format=fmt; d.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+    g_dev->CreateUnorderedAccessView(r,nullptr,&d,fl_cpu_slot(grp,kSrv+slot));
+}
+HRESULT make_tex(unsigned w,unsigned h,DXGI_FORMAT fmt,ID3D12Resource **out){
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{}; d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width=w; d.Height=h;
+    d.DepthOrArraySize=1; d.MipLevels=1; d.Format=fmt; d.SampleDesc.Count=1; d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return g_dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(out));
+}
+HRESULT make_buffer(UINT64 bytes,ID3D12Resource **out){
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{}; d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; d.Width=bytes; d.Height=1; d.DepthOrArraySize=1; d.MipLevels=1;
+    d.Format=DXGI_FORMAT_UNKNOWN; d.SampleDesc.Count=1; d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR; d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return g_dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(out));
+}
+HRESULT make_readback(UINT64 bytes,ID3D12Resource **out){
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC d{}; d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; d.Width=bytes; d.Height=1; d.DepthOrArraySize=1; d.MipLevels=1;
+    d.Format=DXGI_FORMAT_UNKNOWN; d.SampleDesc.Count=1; d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR; d.Flags=D3D12_RESOURCE_FLAG_NONE;
+    return g_dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(out));
+}
+bool compile_source(ID3DBlob **out,const char *src,const char *name){
+    HMODULE mod=LoadLibraryW(L"d3dcompiler_47.dll"); if(!mod){ mgpu::diag::error("[MGPU][NRREUSE] D3DCompile unavailable; NR reuse stays OFF."); return false; }
+    typedef HRESULT (WINAPI *PFN)(LPCVOID,SIZE_T,LPCSTR,const D3D_SHADER_MACRO*,ID3DInclude*,LPCSTR,LPCSTR,UINT,UINT,ID3DBlob**,ID3DBlob**);
+    PFN fn=(PFN)GetProcAddress(mod,"D3DCompile");
+    UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    ID3DBlob *err=nullptr; HRESULT hr=fn?fn(src,strlen(src),name,nullptr,nullptr,"main","cs_5_0",flags,0,out,&err):E_FAIL;
+    if(FAILED(hr)){
+        char l[720]; snprintf(l,sizeof l,"[MGPU][NRREUSE] shader %s compile failed 0x%08X %s",name,(unsigned)hr,err?(const char*)err->GetBufferPointer():"");
+        mgpu::diag::error(l); rel(err); return false;
+    }
+    rel(err); return true;
+}
+bool compile_shader(ID3DBlob **out){ return compile_source(out,kShader,"reuse_f5"); }
+void ensure_srv(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,bool &flag){
+    if(r && !flag){ barrier(cl,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); flag=true; }
+}
+void ensure_uav(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,bool &flag){
+    if(r && flag){ barrier(cl,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS); flag=false; }
+}
+void dispatch_xy(ID3D12GraphicsCommandList *cl,unsigned p,const consts_t &c,unsigned du,unsigned dv){
+    ID3D12DescriptorHeap *heaps[1]={g_heap}; cl->SetDescriptorHeaps(1,heaps);
+    if(c.mode<=1u && g_drop){
+        const UINT z[4]={0u,0u,0u,0u};
+        cl->ClearUnorderedAccessViewUint(gpu_slot(p,kSrv+4u),cpu_slot(p,kSrv+4u),g_drop,z,0,nullptr);
+    }
+    cl->SetComputeRootSignature(g_rs); cl->SetPipelineState(g_pso);
+    cl->SetComputeRoot32BitConstants(0,20,&c,0);
+    cl->SetComputeRootDescriptorTable(1,gpu_slot(p,0));
+    cl->Dispatch((du+7u)/8u,(dv+7u)/8u,1u);
+    if(c.mode<=1u && g_drop && g_drop_rb){
+        barrier(cl,g_drop,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cl->CopyBufferRegion(g_drop_rb,0,g_drop,0,16);
+        barrier(cl,g_drop,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+}
+void dispatch(ID3D12GraphicsCommandList *cl,unsigned p,const consts_t &c){ dispatch_xy(cl,p,c,g_w,g_h); }
+void dispatch_prism(ID3D12GraphicsCommandList *cl,unsigned p,const consts_t &c){
+    ID3D12DescriptorHeap *heaps[1]={g_heap}; cl->SetDescriptorHeaps(1,heaps);
+    cl->SetComputeRootSignature(g_rs); cl->SetPipelineState(g_pso_prism);
+    cl->SetComputeRoot32BitConstants(0,20,&c,0);
+    cl->SetComputeRootDescriptorTable(1,gpu_slot(p,0));
+    cl->Dispatch((g_w+7u)/8u,(g_h+7u)/8u,1u);
+}
+void dispatch_flow(ID3D12GraphicsCommandList *cl,unsigned grp,ID3D12PipelineState *pso,const consts_t &c,unsigned du,unsigned dv){
+    ID3D12DescriptorHeap *heaps[1]={g_fl_heap}; cl->SetDescriptorHeaps(1,heaps);
+    cl->SetComputeRootSignature(g_rs); cl->SetPipelineState(pso);
+    cl->SetComputeRoot32BitConstants(0,20,&c,0);
+    cl->SetComputeRootDescriptorTable(1,fl_gpu_slot(grp,0));
+    cl->Dispatch((du+7u)/8u,(dv+7u)/8u,1u);
+}
+void flow_to_srv(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,unsigned char &st){
+    if(r && st==0){ barrier(cl,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); st=1; }
+}
+void flow_to_uav(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,unsigned char &st){
+    if(r && st==1){ barrier(cl,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS); st=0; }
+}
+ID3D12Resource *flow_update(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *depth,bool depth_inverted){
+    if(!cl||!base||!g_fl_heap||!g_pso_fl_luma||!g_pso_fl_coarse||!g_pso_fl_up||!g_pso_fl_med||!g_pso_fl_conf||!g_pso_fl_atr||!g_pso_fl_fin||!g_fl_luma[0][0]||!g_flow_out[0]||!g_flow_conf[0]) return nullptr;
+    enum { FG_LUMA=0, FG_DOWN0=1, FG_COARSE=5, FG_UP0=6, FG_MED0=11, FG_CONF=15, FG_ATR_A=16, FG_ATR_B=17, FG_FINAL=18, FG_CLR_OUT=19, FG_CLR_CONF=20 };
+    const unsigned newL=1u-g_fl_cur_luma, prevL=g_fl_cur_luma;
+    const unsigned newO=1u-g_fl_cur_out, prevO=g_fl_cur_out;
+    g_fl_grp_off=newL;
+    D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
+    const bool depth_ok=depth&&(dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT)&&dd.Width!=0;
+    ID3D12Resource *dres=depth_ok?depth:base;
+    const DXGI_FORMAT dfmt=depth_ok?dd.Format:g_fmt;
+    // 1. current luma /8 direct, then downsample chain /16 /32 /64 /128.
+    flow_to_uav(cl,g_fl_luma[newL][4],g_st_luma[newL][4]);
+    fl_srv(FG_LUMA,0,base,g_fmt); fl_uav(FG_LUMA,0,g_fl_luma[newL][4],DXGI_FORMAT_R32_FLOAT);
+    consts_t c0{}; c0.w=g_w; c0.h=g_h; c0.mw=g_fl_lw[4]; c0.mh=g_fl_lh[4]; c0.mode=0u;
+    dispatch_flow(cl,FG_LUMA,g_pso_fl_luma,c0,g_fl_lw[4],g_fl_lh[4]);
+    flow_to_srv(cl,g_fl_luma[newL][4],g_st_luma[newL][4]);
+    for(int src=4;src>=1;--src){
+        const int tgt=src-1; const unsigned grp=FG_DOWN0+(unsigned)(4-src);
+        flow_to_uav(cl,g_fl_luma[newL][tgt],g_st_luma[newL][tgt]);
+        fl_srv(grp,0,g_fl_luma[newL][src],DXGI_FORMAT_R32_FLOAT);
+        fl_uav(grp,0,g_fl_luma[newL][tgt],DXGI_FORMAT_R32_FLOAT);
+        consts_t d{}; d.w=g_w; d.h=g_h; d.mw=g_fl_lw[tgt]; d.mh=g_fl_lh[tgt];
+        d.dw=g_fl_lw[src]; d.dh=g_fl_lh[src]; d.mode=1u;
+        dispatch_flow(cl,grp,g_pso_fl_luma,d,g_fl_lw[tgt],g_fl_lh[tgt]);
+        flow_to_srv(cl,g_fl_luma[newL][tgt],g_st_luma[newL][tgt]);
+    }
+    if(!g_fl_have_prev){
+        const float z[4]={0.0f,0.0f,0.0f,0.0f};
+        flow_to_uav(cl,g_flow_out[newO],g_st_out[newO]);
+        fl_uav(FG_CLR_OUT,0,g_flow_out[newO],DXGI_FORMAT_R32G32_FLOAT);
+        cl->ClearUnorderedAccessViewFloat(fl_gpu_slot(FG_CLR_OUT,kSrv+0),fl_cpu_slot(FG_CLR_OUT,kSrv+0),g_flow_out[newO],z,0,nullptr);
+        flow_to_srv(cl,g_flow_out[newO],g_st_out[newO]);
+        flow_to_uav(cl,g_flow_conf[newO],g_st_conf[newO]);
+        fl_uav(FG_CLR_CONF,0,g_flow_conf[newO],DXGI_FORMAT_R32_FLOAT);
+        cl->ClearUnorderedAccessViewFloat(fl_gpu_slot(FG_CLR_CONF,kSrv+0),fl_cpu_slot(FG_CLR_CONF,kSrv+0),g_flow_conf[newO],z,0,nullptr);
+        flow_to_srv(cl,g_flow_conf[newO],g_st_conf[newO]);
+        g_fl_cur_luma=newL; g_fl_cur_out=newO; g_fl_have_prev=true;
+        return g_flow_out[g_fl_cur_out];
+    }
+    flow_to_srv(cl,g_flow_out[prevO],g_st_out[prevO]);
+    flow_to_srv(cl,g_flow_conf[prevO],g_st_conf[prevO]);
+    for(int i=0;i<kFL;++i) flow_to_srv(cl,g_fl_luma[prevL][i],g_st_luma[prevL][i]);
+    // 2. coarse /128 seeded by previous frame flow vs zero.
+    flow_to_uav(cl,g_fl_raw[0],g_st_raw[0]);
+    fl_srv(FG_COARSE,0,g_fl_luma[newL][0],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_COARSE,1,g_fl_luma[prevL][0],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_COARSE,2,g_flow_out[prevO],DXGI_FORMAT_R32G32_FLOAT);
+    fl_srv(FG_COARSE,3,dres,dfmt);
+    fl_uav(FG_COARSE,0,g_fl_raw[0],DXGI_FORMAT_R32G32_FLOAT);
+    consts_t m{}; m.w=g_w; m.h=g_h; m.mw=g_fl_lw[0]; m.mh=g_fl_lh[0]; m.history=1u; m.mvx=3.0f;
+    m.depth_valid=depth_ok?1u:0u; m.depth_tol=g_depth_tol; m.depth_inv=depth_inverted?1u:0u;
+    dispatch_flow(cl,FG_COARSE,g_pso_fl_coarse,m,g_fl_lw[0],g_fl_lh[0]);
+    flow_to_srv(cl,g_fl_raw[0],g_st_raw[0]);
+    // 3. upscale + LK, then bilateral median, at /64 /32 /16 /8.
+    for(int lvl=1;lvl<kFL;++lvl){
+        const unsigned gu=FG_UP0+(unsigned)(lvl-1), gm=FG_MED0+(unsigned)(lvl-1);
+        flow_to_uav(cl,g_fl_raw[lvl],g_st_raw[lvl]);
+        fl_srv(gu,0,g_fl_luma[newL][lvl],DXGI_FORMAT_R32_FLOAT);
+        fl_srv(gu,1,g_fl_luma[prevL][lvl],DXGI_FORMAT_R32_FLOAT);
+        fl_srv(gu,2,g_fl_filt[lvl-1],DXGI_FORMAT_R32G32_FLOAT);
+        fl_srv(gu,3,dres,dfmt);
+        fl_srv(gu,4,g_flow_out[prevO],DXGI_FORMAT_R32G32_FLOAT);
+        fl_uav(gu,0,g_fl_raw[lvl],DXGI_FORMAT_R32G32_FLOAT);
+        consts_t r{}; r.w=g_w; r.h=g_h; r.mw=g_fl_lw[lvl]; r.mh=g_fl_lh[lvl];
+        r.dw=g_fl_lw[lvl-1]; r.dh=g_fl_lh[lvl-1]; r.history=1u;
+        r.depth_valid=depth_ok?1u:0u; r.depth_tol=g_depth_tol; r.depth_inv=depth_inverted?1u:0u;
+        dispatch_flow(cl,gu,g_pso_fl_up,r,g_fl_lw[lvl],g_fl_lh[lvl]);
+        flow_to_srv(cl,g_fl_raw[lvl],g_st_raw[lvl]);
+        flow_to_uav(cl,g_fl_filt[lvl],g_st_filt[lvl]);
+        fl_srv(gm,0,g_fl_raw[lvl],DXGI_FORMAT_R32G32_FLOAT);
+        fl_srv(gm,1,g_fl_luma[newL][lvl],DXGI_FORMAT_R32_FLOAT);
+        fl_uav(gm,0,g_fl_filt[lvl],DXGI_FORMAT_R32G32_FLOAT);
+        consts_t md{}; md.w=g_w; md.h=g_h; md.mw=g_fl_lw[lvl]; md.mh=g_fl_lh[lvl];
+        md.depth_valid=depth_ok?1u:0u; md.depth_tol=g_depth_tol; md.depth_inv=depth_inverted?1u:0u;
+        dispatch_flow(cl,gm,g_pso_fl_med,md,g_fl_lw[lvl],g_fl_lh[lvl]);
+        flow_to_srv(cl,g_fl_filt[lvl],g_st_filt[lvl]);
+    }
+    // 4. confidence at /8.
+    flow_to_uav(cl,g_flow_conf[newO],g_st_conf[newO]);
+    fl_srv(FG_CONF,0,g_fl_luma[newL][4],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_CONF,1,g_fl_luma[prevL][4],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_CONF,2,g_fl_filt[4],DXGI_FORMAT_R32G32_FLOAT);
+    fl_srv(FG_CONF,3,g_flow_conf[prevO],DXGI_FORMAT_R32_FLOAT);
+    fl_uav(FG_CONF,0,g_flow_conf[newO],DXGI_FORMAT_R32_FLOAT);
+    consts_t cf{}; cf.w=g_w; cf.h=g_h; cf.mw=g_fl_lw[4]; cf.mh=g_fl_lh[4]; cf.history=1u;
+    dispatch_flow(cl,FG_CONF,g_pso_fl_conf,cf,g_fl_lw[4],g_fl_lh[4]);
+    flow_to_srv(cl,g_flow_conf[newO],g_st_conf[newO]);
+    // 5. two a-trous passes at /8.
+    flow_to_uav(cl,g_fl_atmp,g_st_atmp);
+    fl_srv(FG_ATR_A,0,g_fl_filt[4],DXGI_FORMAT_R32G32_FLOAT);
+    fl_srv(FG_ATR_A,1,g_flow_conf[newO],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_ATR_A,2,g_fl_luma[newL][4],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_ATR_A,3,dres,dfmt);
+    fl_uav(FG_ATR_A,0,g_fl_atmp,DXGI_FORMAT_R32G32_FLOAT);
+    consts_t a{}; a.w=g_w; a.h=g_h; a.mw=g_fl_lw[4]; a.mh=g_fl_lh[4]; a.mvx=1.0f;
+    a.depth_valid=depth_ok?1u:0u; a.depth_tol=g_depth_tol; a.depth_inv=depth_inverted?1u:0u;
+    dispatch_flow(cl,FG_ATR_A,g_pso_fl_atr,a,g_fl_lw[4],g_fl_lh[4]);
+    flow_to_srv(cl,g_fl_atmp,g_st_atmp);
+    flow_to_uav(cl,g_fl_fin8,g_st_fin8);
+    fl_srv(FG_ATR_B,0,g_fl_atmp,DXGI_FORMAT_R32G32_FLOAT);
+    fl_srv(FG_ATR_B,1,g_flow_conf[newO],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_ATR_B,2,g_fl_luma[newL][4],DXGI_FORMAT_R32_FLOAT);
+    fl_srv(FG_ATR_B,3,dres,dfmt);
+    fl_uav(FG_ATR_B,0,g_fl_fin8,DXGI_FORMAT_R32G32_FLOAT);
+    consts_t b{}; b.w=g_w; b.h=g_h; b.mw=g_fl_lw[4]; b.mh=g_fl_lh[4]; b.mvx=2.0f;
+    b.depth_valid=depth_ok?1u:0u; b.depth_tol=g_depth_tol; b.depth_inv=depth_inverted?1u:0u;
+    dispatch_flow(cl,FG_ATR_B,g_pso_fl_atr,b,g_fl_lw[4],g_fl_lh[4]);
+    flow_to_srv(cl,g_fl_fin8,g_st_fin8);
+    // 6. bilinear final upsample /8 -> /4.
+    flow_to_uav(cl,g_flow_out[newO],g_st_out[newO]);
+    fl_srv(FG_FINAL,0,g_fl_fin8,DXGI_FORMAT_R32G32_FLOAT);
+    fl_uav(FG_FINAL,0,g_flow_out[newO],DXGI_FORMAT_R32G32_FLOAT);
+    consts_t f{}; f.w=g_w; f.h=g_h; f.mw=g_ow; f.mh=g_oh; f.dw=g_fl_lw[4]; f.dh=g_fl_lh[4];
+    dispatch_flow(cl,FG_FINAL,g_pso_fl_fin,f,g_ow,g_oh);
+    flow_to_srv(cl,g_flow_out[newO],g_st_out[newO]);
+    g_fl_cur_luma=newL; g_fl_cur_out=newO; g_fl_have_prev=true;
+    return g_flow_out[g_fl_cur_out];
+}
+void ensure_mv_srv(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,bool &flag){
+    if(r && !flag){ barrier(cl,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); flag=true; }
+}
+void ensure_mv_uav(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,bool &flag){
+    if(r && flag){ barrier(cl,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS); flag=false; }
+}
+void release_motion(){
+    rel(g_mv_acc[0]); rel(g_mv_acc[1]); rel(g_mv_out);
+    g_mv_acc[0]=g_mv_acc[1]=g_mv_out=nullptr;
+    g_mv_acc_srv[0]=g_mv_acc_srv[1]=g_mv_out_srv=false;
+    g_mv_w=g_mv_h=0; g_mv_fmt=DXGI_FORMAT_UNKNOWN;
+    g_mv_cur=0; g_mv_have=false; g_mv_composed=false; g_mv_run=0;
+}
+bool ensure_motion_buffers(ID3D12Resource *motion){
+    if(!motion||!g_dev) return false;
+    D3D12_RESOURCE_DESC md=motion->GetDesc();
+    if(md.Width<2||md.Height<2||md.Format==DXGI_FORMAT_UNKNOWN) return false;
+    if(g_mv_acc[0] && g_mv_w==(unsigned)md.Width && g_mv_h==(unsigned)md.Height && g_mv_fmt==md.Format) return true;
+    release_motion();
+    const unsigned mw=(unsigned)md.Width, mh=(unsigned)md.Height;
+    DXGI_FORMAT mf=md.Format;
+    HRESULT hr=make_tex(mw,mh,mf,&g_mv_acc[0]);
+    if(SUCCEEDED(hr)) hr=make_tex(mw,mh,mf,&g_mv_acc[1]);
+    if(SUCCEEDED(hr)) hr=make_tex(mw,mh,mf,&g_mv_out);
+    if(FAILED(hr)){ release_motion(); char l[180]; snprintf(l,sizeof l,"[MGPU][NRREUSE] MV buffers %ux%u fmt=%d failed 0x%08X.",mw,mh,(int)mf,(unsigned)hr); mgpu::diag::warn(l); return false; }
+    g_mv_w=mw; g_mv_h=mh; g_mv_fmt=mf;
+    g_mv_acc_srv[0]=g_mv_acc_srv[1]=g_mv_out_srv=false;
+    g_mv_cur=0; g_mv_have=false; g_mv_composed=false; g_mv_run=0;
+    return true;
+}
+void release_all(){
+    g_active.store(false);
+    rel(g_out); rel(g_edit[0]); rel(g_edit[1]); rel(g_guide[0]); rel(g_guide[1]);
+    rel(g_shown[0]); rel(g_shown[1]); rel(g_warpL[0]); rel(g_warpL[1]);
+    for(int i=0;i<2;++i) for(int j=0;j<kFL;++j){ rel(g_fl_luma[i][j]); g_fl_luma[i][j]=nullptr; g_st_luma[i][j]=0; }
+    for(int j=0;j<kFL;++j){ rel(g_fl_raw[j]); rel(g_fl_filt[j]); g_fl_raw[j]=g_fl_filt[j]=nullptr; g_st_raw[j]=g_st_filt[j]=0; }
+    rel(g_fl_atmp); rel(g_fl_fin8); g_fl_atmp=g_fl_fin8=nullptr; g_st_atmp=g_st_fin8=0;
+    rel(g_flow_out[0]); rel(g_flow_out[1]); rel(g_flow_conf[0]); rel(g_flow_conf[1]);
+    rel(g_drop); rel(g_drop_rb); rel(g_heap); rel(g_fl_heap); rel(g_pso); rel(g_pso_prism);
+    rel(g_pso_fl_luma); rel(g_pso_fl_coarse); rel(g_pso_fl_up); rel(g_pso_fl_med); rel(g_pso_fl_conf); rel(g_pso_fl_atr); rel(g_pso_fl_fin); rel(g_rs);
+    release_motion();
+    g_out=nullptr; g_edit[0]=g_edit[1]=g_guide[0]=g_guide[1]=g_shown[0]=g_shown[1]=g_warpL[0]=g_warpL[1]=g_drop=g_drop_rb=nullptr;
+    g_flow_out[0]=g_flow_out[1]=g_flow_conf[0]=g_flow_conf[1]=nullptr;
+    g_heap=nullptr; g_fl_heap=nullptr; g_pso=nullptr; g_pso_prism=nullptr;
+    g_pso_fl_luma=g_pso_fl_coarse=g_pso_fl_up=g_pso_fl_med=g_pso_fl_conf=g_pso_fl_atr=g_pso_fl_fin=nullptr; g_rs=nullptr; g_dev=nullptr;
+    g_srv_edit[0]=g_srv_edit[1]=g_srv_guide[0]=g_srv_guide[1]=g_srv_shown[0]=g_srv_shown[1]=g_srv_warpL[0]=g_srv_warpL[1]=false; g_out_srv=false;
+    g_st_conf[0]=g_st_conf[1]=g_st_out[0]=g_st_out[1]=0;
+    for(int j=0;j<kFL;++j){ g_fl_lw[j]=g_fl_lh[j]=0; }
+    g_ow=g_oh=0; g_fl_cur_luma=g_fl_cur_out=0; g_fl_have_prev=false;
+    g_valid=false; g_landed_valid=false; g_landed_pending=false; g_lcur=0; g_since_capture=0; g_last_kind=0;
+    g_hold=false; g_guard_calm=0.0; g_last_share=-1.0f; g_guard_reads=0;
+}
+bool build_objects(){
+    ID3DBlob *cs=nullptr,*cs_prism=nullptr,*fl_l=nullptr,*fl_c=nullptr,*fl_u=nullptr,*fl_m=nullptr,*fl_cf=nullptr,*fl_a=nullptr,*fl_f=nullptr;
+    if(!compile_shader(&cs)) return false;
+    if(!compile_source(&cs_prism,kPrismShader,"reuse_prism")){ rel(cs); return false; }
+    if(!compile_source(&fl_l,kFlowLumaShader,"flow_luma")){ rel(cs); rel(cs_prism); return false; }
+    if(!compile_source(&fl_c,kFlowCoarseShader,"flow_coarse")){ rel(cs); rel(cs_prism); rel(fl_l); return false; }
+    if(!compile_source(&fl_u,kFlowUpscaleShader,"flow_upscale")){ rel(cs); rel(cs_prism); rel(fl_l); rel(fl_c); return false; }
+    if(!compile_source(&fl_m,kFlowMedianShader,"flow_median")){ rel(cs); rel(cs_prism); rel(fl_l); rel(fl_c); rel(fl_u); return false; }
+    if(!compile_source(&fl_cf,kFlowConfidenceShader,"flow_conf")){ rel(cs); rel(cs_prism); rel(fl_l); rel(fl_c); rel(fl_u); rel(fl_m); return false; }
+    if(!compile_source(&fl_a,kFlowATrousShader,"flow_atrous")){ rel(cs); rel(cs_prism); rel(fl_l); rel(fl_c); rel(fl_u); rel(fl_m); rel(fl_cf); return false; }
+    if(!compile_source(&fl_f,kFlowFinalShader,"flow_final")){ rel(cs); rel(cs_prism); rel(fl_l); rel(fl_c); rel(fl_u); rel(fl_m); rel(fl_cf); rel(fl_a); return false; }
+    D3D12_DESCRIPTOR_RANGE ranges[2]={};
+    ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors=kSrv; ranges[0].BaseShaderRegister=0;
+    ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[1].NumDescriptors=kUav; ranges[1].BaseShaderRegister=0;
+    ranges[1].OffsetInDescriptorsFromTableStart=kSrv;
+    D3D12_ROOT_PARAMETER rp[2]={};
+    rp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants.ShaderRegister=0; rp[0].Constants.Num32BitValues=20;
+    rp[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[1].DescriptorTable.NumDescriptorRanges=2;
+    rp[1].DescriptorTable.pDescriptorRanges=ranges;
+    D3D12_ROOT_SIGNATURE_DESC rsd{}; rsd.NumParameters=2; rsd.pParameters=rp;
+    ID3DBlob *sig=nullptr,*err=nullptr;
+    HRESULT hr=D3D12SerializeRootSignature(&rsd,D3D_ROOT_SIGNATURE_VERSION_1,&sig,&err);
+    if(SUCCEEDED(hr)) hr=g_dev->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&g_rs));
+    rel(sig); rel(err);
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs; pd.CS={cs->GetBufferPointer(),cs->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={cs_prism->GetBufferPointer(),cs_prism->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_prism));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_l->GetBufferPointer(),fl_l->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_luma));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_c->GetBufferPointer(),fl_c->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_coarse));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_u->GetBufferPointer(),fl_u->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_up));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_m->GetBufferPointer(),fl_m->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_med));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_cf->GetBufferPointer(),fl_cf->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_conf));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_a->GetBufferPointer(),fl_a->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_atr));
+    }
+    if(SUCCEEDED(hr)){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=g_rs;
+        pd.CS={fl_f->GetBufferPointer(),fl_f->GetBufferSize()};
+        hr=g_dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&g_pso_fl_fin));
+    }
+    rel(cs); rel(cs_prism); rel(fl_l); rel(fl_c); rel(fl_u); rel(fl_m); rel(fl_cf); rel(fl_a); rel(fl_f);
+    if(FAILED(hr)){ char l[200]; snprintf(l,sizeof l,"[MGPU][NRREUSE] PSO/RS failed 0x%08X; reuse stays OFF.",(unsigned)hr); mgpu::diag::error(l); return false; }
+    hr=make_tex(g_w,g_h,g_fmt,&g_out);
+    if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES out fmt=%d failed 0x%08X.",(int)g_fmt,(unsigned)hr); mgpu::diag::error(l); return false; }
+    for(unsigned i=0;i<2;++i){
+        hr=make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_edit[i]);
+        if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES edit%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
+        hr=make_tex(g_w,g_h,DXGI_FORMAT_R32G32B32A32_FLOAT,&g_guide[i]);
+        if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES guide%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
+        hr=make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_shown[i]);
+        if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES shown%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
+    }
+    if(g_prism){
+        for(unsigned i=0;i<2;++i){
+            hr=make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_warpL[i]);
+            if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES warpL%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
+        }
+    }
+    const unsigned fw=(unsigned)std::max(16,(int)(g_w/8u)), fh=(unsigned)std::max(16,(int)(g_h/8u));
+    g_fl_lw[4]=fw; g_fl_lh[4]=fh;
+    g_fl_lw[3]=std::max(1u,fw/2u); g_fl_lh[3]=std::max(1u,fh/2u);
+    g_fl_lw[2]=std::max(1u,fw/4u); g_fl_lh[2]=std::max(1u,fh/4u);
+    g_fl_lw[1]=std::max(1u,fw/8u); g_fl_lh[1]=std::max(1u,fh/8u);
+    g_fl_lw[0]=std::max(1u,fw/16u); g_fl_lh[0]=std::max(1u,fh/16u);
+    g_ow=fw*2u; g_oh=fh*2u;
+    for(int i=0;i<2;++i) for(int j=0;j<kFL;++j) g_st_luma[i][j]=0;
+    for(int j=0;j<kFL;++j){ g_st_raw[j]=0; g_st_filt[j]=0; }
+    g_st_atmp=g_st_fin8=0; g_st_conf[0]=g_st_conf[1]=g_st_out[0]=g_st_out[1]=0;
+    for(unsigned i=0;i<2;++i){
+        for(int j=0;j<kFL;++j){
+            hr=make_tex(g_fl_lw[j],g_fl_lh[j],DXGI_FORMAT_R32_FLOAT,&g_fl_luma[i][j]);
+            if(FAILED(hr)){ char l[180]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES flow luma %u/%d failed 0x%08X.",i,j,(unsigned)hr); mgpu::diag::error(l); return false; }
+        }
+        hr=make_tex(g_ow,g_oh,DXGI_FORMAT_R32G32_FLOAT,&g_flow_out[i]);
+        if(SUCCEEDED(hr)) hr=make_tex(g_fl_lw[4],g_fl_lh[4],DXGI_FORMAT_R32_FLOAT,&g_flow_conf[i]);
+        if(FAILED(hr)){ char l[180]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES flow out%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
+    }
+    for(int j=0;j<kFL;++j){
+        hr=make_tex(g_fl_lw[j],g_fl_lh[j],DXGI_FORMAT_R32G32_FLOAT,&g_fl_raw[j]);
+        if(SUCCEEDED(hr)) hr=make_tex(g_fl_lw[j],g_fl_lh[j],DXGI_FORMAT_R32G32_FLOAT,&g_fl_filt[j]);
+        if(FAILED(hr)){ char l[180]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES flow pyr %d failed 0x%08X.",j,(unsigned)hr); mgpu::diag::error(l); return false; }
+    }
+    hr=make_tex(g_fl_lw[4],g_fl_lh[4],DXGI_FORMAT_R32G32_FLOAT,&g_fl_atmp);
+    if(SUCCEEDED(hr)) hr=make_tex(g_fl_lw[4],g_fl_lh[4],DXGI_FORMAT_R32G32_FLOAT,&g_fl_fin8);
+    if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES flow atr failed 0x%08X.",(unsigned)hr); mgpu::diag::error(l); return false; }
+    hr=make_buffer(256,&g_drop);
+    if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES drop failed 0x%08X.",(unsigned)hr); mgpu::diag::error(l); return false; }
+    hr=make_readback(64,&g_drop_rb);
+    if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES drop_rb failed 0x%08X.",(unsigned)hr); mgpu::diag::error(l); return false; }
+    void *zp=nullptr;
+    if(SUCCEEDED(g_drop_rb->Map(0,nullptr,&zp)) && zp){ memset(zp,0,64); g_drop_rb->Unmap(0,nullptr); }
+    D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors=2*kSlots; hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr=g_dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&g_heap));
+    if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] HEAP failed 0x%08X.",(unsigned)hr); mgpu::diag::error(l); return false; }
+    g_inc=g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_DESCRIPTOR_HEAP_DESC fhd{}; fhd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; fhd.NumDescriptors=kFlGroups*kSlots; fhd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr=g_dev->CreateDescriptorHeap(&fhd,IID_PPV_ARGS(&g_fl_heap));
+    if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] FLOW HEAP failed 0x%08X.",(unsigned)hr); mgpu::diag::error(l); return false; }
+    return true;
+}
+void fill_consts(consts_t &c,ID3D12Resource *motion,ID3D12Resource *depth,unsigned history,unsigned mode,
+                 float msx,float msy,bool depth_inverted,float spread){
+    D3D12_RESOURCE_DESC md{},dd{};
+    if(motion) md=motion->GetDesc(); if(depth) dd=depth->GetDesc();
+    bool motion_ok=motion && md.Width!=0 && md.Height!=0;
+    bool depth_ok=depth && (dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT) && dd.Width!=0 && dd.Height!=0;
+    c.w=g_w; c.h=g_h; c.mw=motion_ok?(unsigned)md.Width:1u; c.mh=motion_ok?(unsigned)md.Height:1u;
+    c.dw=depth_ok?(unsigned)dd.Width:1u; c.dh=depth_ok?(unsigned)dd.Height:1u;
+    c.history=history; c.depth_valid=depth_ok?1u:0u; c.mvx=msx; c.mvy=msy;
+    c.depth_tol=g_depth_tol; c.colour_tol=g_colour_tol; c.depth_inv=depth_inverted?1u:0u;
+    c.mode=mode; c.have_shown=history; c.pad0=0; c.spread_amount=spread; c.f0=g_steady; c.f1=1.0f/255.0f; c.f2=0.0f;
+}
+} // namespace
+
+bool active(){ return g_active.load(std::memory_order_acquire); }
+void configure(float depth_tol,float,float,float,float,float steady,float,float){
+    g_depth_tol=std::clamp(depth_tol,0.005f,1.0f);
+    g_steady=std::clamp(steady,0.0f,1.0f);
+}
+void configure_guard(float max_dropped){
+    g_guard_max=std::clamp(max_dropped,0.0f,1.0f);
+    if(g_guard_max<=0.0f){ g_hold=false; g_guard_calm=0.0; }
+}
+void configure_prism(bool enabled,float stability,float steady,float steady_band){
+    g_prism=enabled;
+    g_p_stability=std::clamp(stability,0.0f,0.95f);
+    g_p_steady=std::clamp(steady,0.0f,1.0f);
+    g_p_band=std::clamp(steady_band,0.005f,1.0f);
+}
+void set_cadence(unsigned cadence){
+    g_cadence=(cadence==2u)?2u:3u;
+}
+bool arm(ID3D12Device *dev,unsigned width,unsigned height,DXGI_FORMAT fmt){
+    if(!dev||width<8||height<8) return false;
+    if(active()&&g_dev==dev&&g_w==width&&g_h==height&&g_fmt==fmt) return true;
+    release_all();
+    g_dev=dev; g_w=width; g_h=height; g_fmt=fmt;
+    dev->AddRef();
+    if(!build_objects()){ release_all(); return false; }
+    g_active.store(true,std::memory_order_release);
+    char line[640]; snprintf(line,sizeof line,
+        "[MGPU][NRREUSE] ARMED %ux%u fmt=%d: engine=%s cadence=%u depth_tol=%.3f steady=%.2f guard=%.3f; %s.",
+        g_w,g_h,(int)g_fmt,g_prism?"PRISM-CARRY(log2 edit + landed + warp + fill + stability/steady)":"F5-detail",
+        g_cadence,(double)g_depth_tol,(double)(g_prism?g_p_steady:g_steady),(double)g_guard_max,
+        g_prism?"" : (g_cadence==2u?"every-2: 1 full + 1 reuse, spread off, F5 Steady":"every-3: spread 1/3-1/2-1 on display"));
+    mgpu::diag::info(line);
+    if(g_prism){
+        snprintf(line,sizeof line,"[MGPU][NRREUSE] prism carry params: stability=%.2f steady=%.2f band=%.3f (Blend=%.2f).",
+                 (double)g_p_stability,(double)g_p_steady,(double)g_p_band,(double)(1.0f-g_p_stability));
+        mgpu::diag::info(line);
+    }
+    return true;
+}
+
+static ID3D12Resource *capture_prism(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *neural,
+                                     ID3D12Resource *motion,float msx,float msy,ID3D12Resource *depth,bool depth_inverted){
+    if(!active()||!cl||!base||!neural||!g_out||!g_pso_prism) return nullptr;
+    D3D12_RESOURCE_DESC bd=base->GetDesc(),nd=neural->GetDesc();
+    if(bd.Width!=g_w||bd.Height!=g_h||nd.Width!=g_w||nd.Height!=g_h){ invalidate(); return nullptr; }
+    const unsigned prev=g_cur,next=1u-g_cur,p=0u;
+    const unsigned lold=g_lcur,lnew=1u-g_lcur;
+    ID3D12Resource *flow=flow_update(cl,base,depth,depth_inverted);
+    const bool use_flow=flow!=nullptr;
+    ID3D12Resource *mvres=use_flow?flow:motion;
+    const float fmx=use_flow?1.0f:msx, fmy=use_flow?1.0f:msy;
+    const bool hist_ok=g_valid && mvres!=nullptr;
+    if(hist_ok){ ensure_srv(cl,g_shown[prev],g_srv_shown[prev]); ensure_srv(cl,g_guide[prev],g_srv_guide[prev]);
+                 ensure_srv(cl,g_warpL[prev],g_srv_warpL[prev]); }
+    if(g_landed_valid) ensure_srv(cl,g_edit[lold],g_srv_edit[lold]);
+    ensure_uav(cl,g_shown[next],g_srv_shown[next]); ensure_uav(cl,g_guide[next],g_srv_guide[next]);
+    ensure_uav(cl,g_warpL[next],g_srv_warpL[next]);
+    ensure_uav(cl,g_edit[lnew],g_srv_edit[lnew]); ensure_uav(cl,g_out,g_out_srv);
+    barrier(cl,neural,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
+    bool depth_ok=depth&&(dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT)&&dd.Width!=0;
+    srv(p,0,base,g_fmt);
+    srv(p,1,hist_ok?g_shown[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
+    srv(p,2,g_landed_valid?g_edit[lold]:base,g_landed_valid?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
+    srv(p,3,mvres?mvres:base,mvres?(use_flow?DXGI_FORMAT_R32G32_FLOAT:(DXGI_FORMAT)motion->GetDesc().Format):g_fmt);
+    srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
+    srv(p,5,hist_ok?g_guide[prev]:base,hist_ok?DXGI_FORMAT_R32G32B32A32_FLOAT:g_fmt);
+    srv(p,6,hist_ok?g_warpL[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
+    srv(p,7,neural,g_fmt);
+    uav(p,0,g_out,g_fmt); uav(p,1,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT);
+    uav(p,3,g_warpL[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,4,g_edit[lnew],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav_buffer(p,5,g_drop);
+    consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,0u,fmx,fmy,depth_inverted,0.0f);
+    c.have_shown=g_landed_valid?1u:0u; c.spread_amount=1.0f-g_p_stability;
+    c.f0=g_p_steady; c.f1=g_p_band; c.f2=0.0f;
+    dispatch_prism(cl,p,c);
+    barrier(cl,neural,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
+    barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
+    barrier(cl,g_warpL[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_warpL[next]=true;
+    barrier(cl,g_edit[lnew],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_edit[lnew]=true;
+    barrier(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_srv=true;
+    g_lcur=lnew; g_landed_valid=true; g_landed_pending=true;
+    g_cur=next; g_valid=true; g_since_capture=0; g_last_kind=1; ++g_captures;
+    g_mv_have=false; g_mv_run=0; g_mv_composed=false;
+    if(g_captures==1ull||g_captures%300ull==0ull){
+        char line[360]; snprintf(line,sizeof line,
+            "[MGPU][NRREUSE][LIVE] engine=PRISM captures=%llu composes=%llu cadence=%u motion=%s stability=%.2f steady=%.2f band=%.3f.",
+            g_captures,g_composes,g_cadence,use_flow?"FLOW":(motion?"REAL":"MISSING"),(double)g_p_stability,(double)g_p_steady,(double)g_p_band);
+        mgpu::diag::info(line);
+    }
+    return g_out;
+}
+
+static ID3D12Resource *compose_prism(ID3D12GraphicsCommandList *cl,unsigned parity,ID3D12Resource *base,
+                                     ID3D12Resource *motion,float msx,float msy,ID3D12Resource *depth,bool depth_inverted){
+    if(!active()||!cl||!base||!g_out||!g_pso_prism||!g_landed_valid) return nullptr;
+    D3D12_RESOURCE_DESC bd=base->GetDesc(); if(bd.Width!=g_w||bd.Height!=g_h) return nullptr;
+    if(!g_valid) return nullptr;
+    const unsigned prev=g_cur,next=1u-g_cur,p=parity&1u;
+    const unsigned landed=g_lcur,landedOther=1u-g_lcur;
+    ID3D12Resource *flow=flow_update(cl,base,depth,depth_inverted);
+    const bool use_flow=flow!=nullptr;
+    ID3D12Resource *mvres=use_flow?flow:motion;
+    const float fmx=use_flow?1.0f:msx, fmy=use_flow?1.0f:msy;
+    const bool hist_ok=(mvres!=nullptr);
+    const unsigned mode=g_landed_pending?1u:2u;
+    ensure_srv(cl,g_shown[prev],g_srv_shown[prev]); ensure_srv(cl,g_guide[prev],g_srv_guide[prev]);
+    ensure_srv(cl,g_warpL[prev],g_srv_warpL[prev]); ensure_srv(cl,g_edit[landed],g_srv_edit[landed]);
+    ensure_uav(cl,g_shown[next],g_srv_shown[next]); ensure_uav(cl,g_guide[next],g_srv_guide[next]);
+    ensure_uav(cl,g_warpL[next],g_srv_warpL[next]); ensure_uav(cl,g_out,g_out_srv);
+    ++g_since_capture;
+    D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
+    bool depth_ok=depth&&(dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT)&&dd.Width!=0;
+    srv(p,0,base,g_fmt); srv(p,1,g_shown[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv(p,2,g_edit[landed],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv(p,3,mvres?mvres:base,mvres?(use_flow?DXGI_FORMAT_R32G32_FLOAT:(DXGI_FORMAT)motion->GetDesc().Format):g_fmt);
+    srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
+    srv(p,5,g_guide[prev],DXGI_FORMAT_R32G32B32A32_FLOAT);
+    srv(p,6,g_warpL[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv(p,7,base,g_fmt);
+    uav(p,0,g_out,g_fmt); uav(p,1,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT);
+    uav(p,3,g_warpL[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,4,g_edit[landedOther],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav_buffer(p,5,g_drop);
+    consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,mode,fmx,fmy,depth_inverted,1.0f-g_p_stability);
+    c.have_shown=1u; c.spread_amount=1.0f-g_p_stability; c.f0=0.0f; c.f1=0.0f; c.f2=0.0f;
+    dispatch_prism(cl,p,c);
+    barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
+    barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
+    barrier(cl,g_warpL[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_warpL[next]=true;
+    barrier(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_srv=true;
+    g_landed_pending=false;
+    g_cur=next; g_last_kind=2; ++g_composes;
+    if(g_composes==1ull||g_composes%600ull==0ull){
+        char line[340]; snprintf(line,sizeof line,
+            "[MGPU][NRREUSE][LIVE] engine=PRISM captures=%llu composes=%llu cadence=%u since=%u mode=%u blend=%.2f motion=%s.",
+            g_captures,g_composes,g_cadence,g_since_capture,mode,(double)(1.0f-g_p_stability),use_flow?"FLOW":(motion?"REAL":"MISSING"));
+        mgpu::diag::info(line);
+    }
+    return g_out;
+}
+
+ID3D12Resource *capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *neural,
+                        ID3D12Resource *motion,float msx,float msy,ID3D12Resource *depth,bool depth_inverted){
+    if(g_prism) return capture_prism(cl,base,neural,motion,msx,msy,depth,depth_inverted);
+    if(!active()||!cl||!base||!neural||!g_out) return nullptr;
+    D3D12_RESOURCE_DESC bd=base->GetDesc(),nd=neural->GetDesc();
+    if(bd.Width!=g_w||bd.Height!=g_h||nd.Width!=g_w||nd.Height!=g_h){ invalidate(); return nullptr; }
+    const unsigned prev=g_cur,next=1u-g_cur,p=0u;
+    const bool hist_ok=g_valid && motion!=nullptr;
+    if(hist_ok){ ensure_srv(cl,g_edit[prev],g_srv_edit[prev]); ensure_srv(cl,g_guide[prev],g_srv_guide[prev]); ensure_srv(cl,g_shown[prev],g_srv_shown[prev]); }
+    ensure_uav(cl,g_edit[next],g_srv_edit[next]); ensure_uav(cl,g_guide[next],g_srv_guide[next]);
+    ensure_uav(cl,g_shown[next],g_srv_shown[next]); ensure_uav(cl,g_out,g_out_srv);
+    barrier(cl,neural,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
+    bool depth_ok=depth&&(dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT)&&dd.Width!=0;
+    srv(p,0,base,g_fmt); srv(p,1,neural,g_fmt);
+    srv(p,2,hist_ok?g_guide[prev]:base,hist_ok?DXGI_FORMAT_R32G32B32A32_FLOAT:g_fmt);
+    srv(p,3,motion?motion:base,motion?(DXGI_FORMAT)motion->GetDesc().Format:g_fmt);
+    srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
+    srv(p,5,hist_ok?g_shown[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
+    uav(p,0,g_out,g_fmt); uav(p,1,g_edit[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT); uav(p,3,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT); uav_buffer(p,4,g_drop);
+    float spread=(hist_ok && g_cadence>=3u)?(2.0f/3.0f):0.0f;
+    consts_t c{}; fill_consts(c,motion,depth,hist_ok?1u:0u,0u,msx,msy,depth_inverted,spread);
+    dispatch(cl,p,c);
+    barrier(cl,neural,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    barrier(cl,g_edit[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_edit[next]=true;
+    barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
+    barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
+    barrier(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_srv=true;
+    g_cur=next; g_valid=true; g_since_capture=0; g_last_kind=1; ++g_captures;
+    g_mv_have=false; g_mv_run=0; g_mv_composed=false;
+    if(g_captures==1ull||g_captures%300ull==0ull){
+        char line[320]; snprintf(line,sizeof line,"[MGPU][NRREUSE][LIVE] captures=%llu composes=%llu cadence=%u motion=%s mvops=%llu mvcompose=%llu guard=%.3f/%s dropped=%.3f; %s.",
+            g_captures,g_composes,g_cadence,motion?"REAL":"MISSING",g_mv_ops,g_mv_composes,(double)g_guard_max,g_hold?"ON":"OFF",(double)g_last_share,g_cadence==2u?"every-2 F5 Steady":"F5 spread full=2/3");
+        mgpu::diag::info(line);
+    }
+    return g_out;
+}
+
+ID3D12Resource *compose(ID3D12GraphicsCommandList *cl,unsigned parity,ID3D12Resource *base,ID3D12Resource *motion,
+                        float msx,float msy,ID3D12Resource *depth,bool depth_inverted){
+    if(g_prism) return compose_prism(cl,parity,base,motion,msx,msy,depth,depth_inverted);
+    if(!active()||!cl||!base||!g_out) return nullptr;
+    D3D12_RESOURCE_DESC bd=base->GetDesc(); if(bd.Width!=g_w||bd.Height!=g_h) return nullptr;
+    if(!g_valid) return nullptr;
+    const unsigned prev=g_cur,next=1u-g_cur,p=parity&1u;
+    const bool hist_ok=(motion!=nullptr);
+    ensure_srv(cl,g_edit[prev],g_srv_edit[prev]); ensure_srv(cl,g_guide[prev],g_srv_guide[prev]); ensure_srv(cl,g_shown[prev],g_srv_shown[prev]);
+    ensure_uav(cl,g_edit[next],g_srv_edit[next]); ensure_uav(cl,g_guide[next],g_srv_guide[next]);
+    ensure_uav(cl,g_shown[next],g_srv_shown[next]); ensure_uav(cl,g_out,g_out_srv);
+    ++g_since_capture;
+    D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
+    bool depth_ok=depth&&(dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT)&&dd.Width!=0;
+    srv(p,0,base,g_fmt); srv(p,1,g_edit[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv(p,2,g_guide[prev],DXGI_FORMAT_R32G32B32A32_FLOAT);
+    srv(p,3,motion?motion:base,motion?(DXGI_FORMAT)motion->GetDesc().Format:g_fmt);
+    srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
+    srv(p,5,g_shown[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,0,g_out,g_fmt); uav(p,1,g_edit[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT); uav(p,3,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT); uav_buffer(p,4,g_drop);
+    float spread=0.0f;
+    if(g_cadence>=3u) spread=(g_since_capture==1u)?0.5f:0.0f;
+    consts_t c{}; fill_consts(c,motion,depth,hist_ok?1u:0u,1u,msx,msy,depth_inverted,spread);
+    dispatch(cl,p,c);
+    barrier(cl,g_edit[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_edit[next]=true;
+    barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
+    barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
+    barrier(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_srv=true;
+    g_cur=next; g_last_kind=2; ++g_composes;
+    if(g_composes==1ull||g_composes%600ull==0ull){
+        char line[260]; snprintf(line,sizeof line,"[MGPU][NRREUSE][LIVE] captures=%llu composes=%llu cadence=%u since=%u spread=%.2f motion=%s.",
+            g_captures,g_composes,g_cadence,g_since_capture,(double)spread,motion?"REAL":"MISSING");
+        mgpu::diag::info(line);
+    }
+    return g_out;
+}
+
+ID3D12Resource *save_motion(ID3D12GraphicsCommandList *cl,ID3D12Resource *motion,
+                            float msx,float msy){
+    if(!active()||!cl||!motion) return nullptr;
+    if(!ensure_motion_buffers(motion)) return nullptr;
+    const bool acc = g_mv_have && g_mv_run > 0u;
+    const unsigned src = g_mv_cur, dst = acc ? (1u - g_mv_cur) : 0u;
+    const unsigned p = 0u;
+    if(acc) ensure_mv_srv(cl,g_mv_acc[src],g_mv_acc_srv[src]);
+    ensure_mv_uav(cl,g_mv_acc[dst],g_mv_acc_srv[dst]);
+    for(unsigned s=0;s<6u;++s) srv(p,s,motion,g_mv_fmt);
+    for(unsigned u=0;u<5u;++u) uav(p,u,g_mv_acc[dst],g_mv_fmt);
+    srv(p,3,motion,g_mv_fmt);
+    srv(p,6,acc?g_mv_acc[src]:motion,g_mv_fmt);
+    uav(p,5,g_mv_acc[dst],g_mv_fmt);
+    consts_t c{};
+    c.w=g_w; c.h=g_h; c.mw=g_mv_w; c.mh=g_mv_h;
+    c.dw=1; c.dh=1; c.history=acc?1u:0u; c.depth_valid=0u;
+    c.mvx=msx; c.mvy=msy; c.depth_tol=g_depth_tol; c.colour_tol=g_colour_tol;
+    c.depth_inv=0u; c.mode=acc?3u:2u; c.have_shown=0u;
+    dispatch_xy(cl,p,c,g_mv_w,g_mv_h);
+    barrier(cl,g_mv_acc[dst],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g_mv_acc_srv[dst]=true;
+    g_mv_cur=dst; g_mv_have=true; g_mv_composed=false; ++g_mv_run; ++g_mv_ops;
+    return g_mv_acc[g_mv_cur];
+}
+
+ID3D12Resource *compose_motion(ID3D12GraphicsCommandList *cl,ID3D12Resource *motion,
+                               float msx,float msy){
+    if(!active()||!cl||!motion) return nullptr;
+    if(g_mv_composed && g_mv_out) return g_mv_out;
+    if(!g_mv_have || g_mv_run==0u) return nullptr;
+    if(!ensure_motion_buffers(motion)) return nullptr;
+    const unsigned src=g_mv_cur, p=0u;
+    ensure_mv_srv(cl,g_mv_acc[src],g_mv_acc_srv[src]);
+    ensure_mv_uav(cl,g_mv_out,g_mv_out_srv);
+    for(unsigned s=0;s<6u;++s) srv(p,s,motion,g_mv_fmt);
+    for(unsigned u=0;u<5u;++u) uav(p,u,g_mv_out,g_mv_fmt);
+    srv(p,3,motion,g_mv_fmt);
+    srv(p,6,g_mv_acc[src],g_mv_fmt);
+    uav(p,5,g_mv_out,g_mv_fmt);
+    consts_t c{};
+    c.w=g_w; c.h=g_h; c.mw=g_mv_w; c.mh=g_mv_h;
+    c.dw=1; c.dh=1; c.history=1u; c.depth_valid=0u;
+    c.mvx=msx; c.mvy=msy; c.depth_tol=g_depth_tol; c.colour_tol=g_colour_tol;
+    c.depth_inv=0u; c.mode=4u; c.have_shown=0u;
+    dispatch_xy(cl,p,c,g_mv_w,g_mv_h);
+    barrier(cl,g_mv_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g_mv_out_srv=true;
+    g_mv_composed=true; g_mv_have=false; g_mv_run=0; ++g_mv_composes;
+    return g_mv_out;
+}
+
+bool motion_hold(){
+    if(!active()) return false;
+    if(g_guard_max<=0.0f){ g_hold=false; return false; }
+    if(g_drop_rb){
+        void *ptr=nullptr;
+        if(SUCCEEDED(g_drop_rb->Map(0,nullptr,&ptr)) && ptr){
+            const unsigned v=*reinterpret_cast<const unsigned*>(ptr);
+            g_drop_rb->Unmap(0,nullptr);
+            const float share=(float)v/(1024.0f*(float)g_w*(float)g_h);
+            g_last_share=share;
+            ++g_guard_reads;
+            const auto now=std::chrono::steady_clock::now();
+            double dt=0.0;
+            if(g_guard_time.time_since_epoch().count()!=0)
+                dt=std::chrono::duration<double>(now-g_guard_time).count();
+            g_guard_time=now;
+            const double step=(dt>0.0 && dt<1.0)?dt:0.0;
+            const bool was=g_hold;
+            if(share>g_guard_max){ g_hold=true; g_guard_calm=0.0; }
+            else {
+                g_guard_calm+=step;
+                if(g_guard_calm>=0.3) g_hold=false;
+            }
+            if(was!=g_hold){
+                char l[260]; snprintf(l,sizeof l,
+                    "[MGPU][NRREUSE][GUARD] dropped=%.3f max=%.3f hold=%s reads=%llu.",
+                    (double)share,(double)g_guard_max,g_hold?"ON":"OFF",g_guard_reads);
+                mgpu::diag::info(l);
+            } else if(g_guard_reads==1ull || (g_guard_reads%600ull)==0ull){
+                char l[260]; snprintf(l,sizeof l,
+                    "[MGPU][NRREUSE][GUARD][LIVE] dropped=%.3f max=%.3f hold=%s reads=%llu.",
+                    (double)share,(double)g_guard_max,g_hold?"ON":"OFF",g_guard_reads);
+                mgpu::diag::info(l);
+            }
+        }
+    }
+    return g_hold;
+}
+float motion_dropped(){ return g_last_share; }
+void invalidate(){ g_valid=false; g_landed_valid=false; g_landed_pending=false; g_lcur=0; g_since_capture=0; g_last_kind=0;
+    g_mv_have=false; g_mv_run=0; g_mv_composed=false;
+    g_hold=false; g_guard_calm=0.0; g_guard_time={}; }
+void release(){ release_all(); }
+}

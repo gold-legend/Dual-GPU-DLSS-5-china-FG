@@ -55,6 +55,7 @@ struct set_t
 
 std::atomic<bool> g_on{false};
 bool g_armed = false, g_diagnose = false, g_bound = false;
+bool g_xess_conflict = false;
 arm_info g_i{};
 set_t g_set[SETS];
 unsigned g_k = 0;
@@ -150,6 +151,14 @@ bool read_keys(int &framegen, unsigned long long &app_id, bool &diagnose, bool &
     if (got > mgpu::config::MAX_BYTES) return false;
     const char *v = mgpu::config::find(buf.data(), got, "FrameGen");
     framegen = v != nullptr ? atoi(v) : 0;
+    v = mgpu::config::find(buf.data(), got, "XeSSFG");
+    const bool xess_on = v != nullptr && atoi(v) == 1;
+    // The two channels both own Present and are mutually exclusive. The menu
+    // writes one off when enabling the other; this catches hand-edited/stale
+    // ini files so a leftover XeSSFG=1 can never arm DLSS FG on top of XeSS's
+    // proxy swapchain. XeSS wins because it has already wrapped the chain.
+    g_xess_conflict = framegen == 4 && xess_on;
+    if (g_xess_conflict) framegen = 0;
     v = mgpu::config::find(buf.data(), got, "NativeInput");
     diagnose = v != nullptr && atoi(v) == 1;
     v = mgpu::config::find(buf.data(), got, "FGPace");
@@ -349,6 +358,7 @@ bool ensure_feature(ID3D12GraphicsCommandList *cl)
     p->Set("DLSSG.InternalWidth", g_i.mvec_w != 0u ? g_i.mvec_w : g_i.w);
     p->Set("DLSSG.InternalHeight", g_i.mvec_h != 0u ? g_i.mvec_h : g_i.h);
     p->Set("DLSSG.DynamicResolution", 0u);
+    mgpu::diag::info("[MGPU][FG] DLSSG preset: driver/default (A); preset B needs UI/HUD buffers, forcing it without them breaks composition");
     mgpu::diag::info("[MGPU][FG] entering official CreateFeature(FrameGeneration) on the GPU1-local input path");
     r = g_create(cl, NVSDK_NGX_Feature_FrameGeneration, p, &g_handle);
     char line[360];
@@ -600,6 +610,8 @@ bool arm(const arm_info &i)
                  g_diagnose ? 1 : 0);
         mgpu::diag::info(line);
     }
+    if (g_xess_conflict)
+        mgpu::diag::warn("[MGPU][FG] FrameGen=4 ignored because XeSSFG=1: channels are mutually exclusive, XeSS owns Present");
     if (!ini_ok || fgv != 4) return false;
     if (i.ndev == nullptr || i.nqueue == nullptr || i.w == 0 || i.h == 0 || i.game_luid == 0) return false;
     g_tried = g_up = false; g_k = 0; g_fid = g_last_eval_fid = g_last_eval_color = 0;
@@ -699,17 +711,17 @@ unsigned dynamic_step()
     return g_dgate.m == 0u ? 0u : g_dgate.allowed(asked);
 }
 
-void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
+bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
             ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el, uint64_t game_frame)
 {
-    if (cl == nullptr || nr_final == nullptr || game_frame == 0 || (!on() && !g_diagnose)) return;
-    if (g_thread_failed.load(std::memory_order_acquire)) { fail_for_arm("the presentation thread failed"); return; }
+    if (cl == nullptr || nr_final == nullptr || game_frame == 0 || (!on() && !g_diagnose)) return false;
+    if (g_thread_failed.load(std::memory_order_acquire)) { fail_for_arm("the presentation thread failed"); return false; }
     set_t &set = g_set[g_k];
     if (!on())
     {
         if (g_diagnose)
             native_gpu1::prepare(g_i.ndev, g_i.nqueue, cl, g_i.game_luid, game_frame, 0, false, set.native);
-        return;
+        return false;
     }
     unsigned dynamic = 0;
     if (g_dcheck != 0) dynamic = dynamic_step();
@@ -719,15 +731,15 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
                            g_pfence->GetCompletedValue() < set.fence)))
     {
         ++g_busy_skips;
-        return;
+        return false;
     }
     unsigned rw = 0, rh = 0; DXGI_FORMAT rf = DXGI_FORMAT_UNKNOWN;
     if (!extents(nr_final, rw, rh, rf) || rw != g_i.w || rh != g_i.h || rf != g_i.fmt)
-    { fail_for_arm("final neural resource extent/format changed; the stream must be re-armed"); return; }
+    { fail_for_arm("final neural resource extent/format changed; the stream must be re-armed"); return false; }
 
     // Match 0.6.0: create DLSSG before recording the real-colour copy and use
     // the textures already on GPU1. No second cross-adapter import is involved.
-    if (dynamic != 1u && (mvec != nullptr || mgpu::fgpair::active()) && depth != nullptr && !g_up && !ensure_feature(cl)) return;
+    if (dynamic != 1u && (mvec != nullptr || mgpu::fgpair::active()) && depth != nullptr && !g_up && !ensure_feature(cl)) return false;
     transition(cl, nr_final, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transition(cl, set.real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     cl->CopyResource(set.real, nr_final);
@@ -880,6 +892,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
         }
     }
     g_k = (g_k + 1u) % SETS;
+    return true;
 }
 
 bool handoff(float r, float g, float b)

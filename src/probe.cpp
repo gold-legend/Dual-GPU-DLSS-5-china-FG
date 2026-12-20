@@ -85,6 +85,7 @@ struct cand
                                         //       rather than through our table
     std::atomic<unsigned long long> d;  // mvec: BeginRenderPass render targets
     std::atomic<unsigned long long> e;  // mvec: appearances in a barrier
+    std::atomic<unsigned long long> f;  // R357: barriers counted after the published source was evicted
     std::atomic<unsigned int> last_old; // mvec: last barrier's before-state
     std::atomic<unsigned int> last_new; // mvec: last barrier's after-state
 };
@@ -196,6 +197,13 @@ std::atomic<bool> g_r315_transition{true};         // R315b: gpu1's answer - fir
 std::atomic<unsigned long long> g_r315_tail_copies{0};
 std::atomic<unsigned long long> g_mvec_skips;      // already done this frame
 unsigned long long g_mvec_last_frame = ~0ull;
+// R357: when the published velocity resource is destroyed, the stream's source
+// goes to zero until the next 10-second dump re-ranks the census. That is up to
+// 300 frames of zero-field fallback after every velocity-target recreation.
+// Remember the evicted source's footprint and re-pick the matching live
+// candidate with the most post-eviction barriers after a short hold.
+std::atomic<unsigned long long> g_mvec_repick_w{0}, g_mvec_repick_h{0}, g_mvec_repick_fmt{0};
+std::atomic<unsigned> g_mvec_repick_events{0};
 
 // The semantic lane's chosen depth resource. Declared HERE rather than beside
 // the rest of the semantic lane because on_destroy_resource must clear it, and
@@ -1048,6 +1056,7 @@ void add_candidate(lane &L, unsigned long long handle, unsigned int w,
             L.t[i].width = w; L.t[i].height = h; L.t[i].format = fmt;
             L.t[i].a.store(0, std::memory_order_relaxed);
             L.t[i].b.store(0, std::memory_order_relaxed);
+            L.t[i].f.store(0, std::memory_order_relaxed);
             L.t[i].handle = handle;      // published LAST
             return;
         }
@@ -1064,6 +1073,7 @@ void add_candidate(lane &L, unsigned long long handle, unsigned int w,
     L.t[n].format = fmt;
     L.t[n].a.store(0, std::memory_order_relaxed);
     L.t[n].b.store(0, std::memory_order_relaxed);
+    L.t[n].f.store(0, std::memory_order_relaxed);
     L.n.store(n + 1, std::memory_order_release);
 }
 
@@ -1588,6 +1598,45 @@ void on_barrier(reshade::api::command_list *cl, uint32_t count,
         const int ci = find_index(g_mvec, res[k].handle);
         if (ci < 0) continue;
         g_mvec.t[ci].e.fetch_add(1, std::memory_order_relaxed);
+        if (g_mvec_repick_w.load(std::memory_order_relaxed) == g_mvec.t[ci].width &&
+            g_mvec_repick_h.load(std::memory_order_relaxed) == g_mvec.t[ci].height &&
+            g_mvec_repick_fmt.load(std::memory_order_relaxed) == g_mvec.t[ci].format)
+        {
+            g_mvec.t[ci].f.fetch_add(1, std::memory_order_relaxed);
+            const unsigned ev = g_mvec_repick_events.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (ev >= 16u && g_mvec_src.load(std::memory_order_relaxed) == 0ull)
+            {
+                unsigned long long best = 0ull, best_f = 0ull;
+                {
+                    std::lock_guard<std::mutex> lk(g_table_lock);
+                    const unsigned n = g_mvec.n.load(std::memory_order_relaxed);
+                    for (unsigned i = 0; i < n; ++i)
+                        if (g_mvec.t[i].handle != 0 &&
+                            g_mvec.t[i].width == g_mvec_repick_w.load(std::memory_order_relaxed) &&
+                            g_mvec.t[i].height == g_mvec_repick_h.load(std::memory_order_relaxed) &&
+                            g_mvec.t[i].format == g_mvec_repick_fmt.load(std::memory_order_relaxed))
+                        {
+                            const unsigned long long c = g_mvec.t[i].f.load(std::memory_order_relaxed);
+                            if (c > best_f) { best_f = c; best = g_mvec.t[i].handle; }
+                        }
+                }
+                if (best != 0ull && best_f > 0ull)
+                {
+                    g_mvec_src.store(best, std::memory_order_relaxed);
+                    g_mvec_repick_w.store(0ull, std::memory_order_relaxed);
+                    g_mvec_repick_h.store(0ull, std::memory_order_relaxed);
+                    g_mvec_repick_fmt.store(0ull, std::memory_order_relaxed);
+                    char rl[260];
+                    snprintf(rl, sizeof rl,
+                             "[MGPU][R357] MV source evicted: re-picked 0x%llx after %u matching barrier event(s) "
+                             "from live candidates (best recent barriers=%llu) - closes the 10-second dump gap.",
+                             best, ev, best_f);
+                    mgpu::diag::info(rl);
+                }
+                else
+                    g_mvec_repick_events.store(0, std::memory_order_relaxed);
+            }
+        }
         g_bar_matched.fetch_add(1, std::memory_order_relaxed);
         if (old_states != nullptr)
             g_mvec.t[ci].last_old.store(
@@ -1716,8 +1765,33 @@ void on_destroy_resource(reshade::api::device *device,
     }
     {
         const unsigned n = g_mvec.n.load(std::memory_order_relaxed);
+        bool src_evicted = false;
+        unsigned long long rpw = 0, rph = 0, rpf = 0;
         for (unsigned i = 0; i < n; ++i)
-            if (g_mvec.t[i].handle == h) { g_mvec.t[i].handle = 0; ++hit; }
+            if (g_mvec.t[i].handle == h)
+            {
+                if (g_mvec_src.load(std::memory_order_relaxed) == h)
+                {
+                    src_evicted = true;
+                    rpw = g_mvec.t[i].width;
+                    rph = g_mvec.t[i].height;
+                    rpf = g_mvec.t[i].format;
+                }
+                g_mvec.t[i].handle = 0;
+                ++hit;
+            }
+        if (src_evicted)
+        {
+            g_mvec_repick_w.store(rpw, std::memory_order_relaxed);
+            g_mvec_repick_h.store(rph, std::memory_order_relaxed);
+            g_mvec_repick_fmt.store(rpf, std::memory_order_relaxed);
+            g_mvec_repick_events.store(0, std::memory_order_relaxed);
+            for (unsigned i = 0; i < n; ++i)
+                if (g_mvec.t[i].handle != 0 &&
+                    g_mvec.t[i].width == rpw && g_mvec.t[i].height == rph &&
+                    g_mvec.t[i].format == rpf)
+                    g_mvec.t[i].f.store(0, std::memory_order_relaxed);
+        }
     }
     {
         const unsigned n = g_dsv_n.load(std::memory_order_relaxed);
@@ -2315,6 +2389,14 @@ void dump()
                     // excludes the small effect buffers.
                     if (g_scene_w == 0 || g_scene_h == 0) continue;
                     if (c.width == 0 || c.height == 0) continue;
+                    // Motion vectors are signed displacements: only float/typeless
+                    // two-channel layouts are vectors. A same-size R16G16_UNORM
+                    // target (fmt=35) is some other intermediate; picking it made
+                    // the armed slot (fmt=34) refuse every copy once the ranking
+                    // switched, killing the whole MV lane mid-run.
+                    if (c.format != 15u && c.format != 16u &&   // R32G32_TYPELESS / FLOAT
+                        c.format != 33u && c.format != 34u)     // R16G16_TYPELESS / FLOAT
+                        continue;
                     {
                         const double fx = (double)c.width  / (double)g_scene_w;
                         const double fy = (double)c.height / (double)g_scene_h;

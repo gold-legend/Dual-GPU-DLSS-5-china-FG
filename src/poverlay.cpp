@@ -33,6 +33,7 @@
 #include "font_mono_bold.h"
 #include "diag.hpp"
 #include "gpu1_context.hpp"
+#include "fg_xess.hpp"
 #include "prism_finish.hpp"
 #include "prism_sync.hpp"
 #include "prism_x1_multi.hpp"
@@ -357,9 +358,19 @@ void HookPads()
 // Our own gamepad reads.
 PadStateFn padRead = nullptr;
 
-// The game window's messages: none of the mouse or keys reach the game while the panel is open.
+// One process can present several swap-chain windows (the game chain, the
+// bridge chain, and a second ReShade runtime). A single global old-proc cannot
+// forward for all of them: switching to a second HWND overwrote gameProc, and
+// re-subclassing an already-hooked HWND could store HkWndProc itself, which
+// made CallWindowProcW recurse until EXCEPTION_STACK_OVERFLOW. Keep one
+// old-proc slot per HWND and look it up inside the window proc.
+struct SubclassSlot
+{
+    std::atomic<HWND> hwnd{nullptr};
+    std::atomic<WNDPROC> proc{nullptr};
+};
+SubclassSlot subclassSlots[8];
 HWND gameWnd = nullptr;
-WNDPROC gameProc = nullptr;
 std::atomic<int> wheel{0};
 
 // Own key/button state, tracked from the hooked wndproc. 2026-10-29: the
@@ -452,6 +463,19 @@ static void translate_dpi_unaware_game_size(HWND h, UINT m, LPARAM &l)
 
 LRESULT CALLBACK HkWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    // A previous window procedure (or DefWindowProcW) can synchronously send a
+    // second message back to this HWND while the first one is still being
+    // forwarded. Forwarding that message again loops until the stack dies. Let
+    // nested messages take the default path instead of re-entering the chain.
+    static thread_local int wndproc_depth = 0;
+    if (wndproc_depth > 0)
+        return DefWindowProcW(h, m, w, l);
+    struct WndprocDepthGuard
+    {
+        int &d;
+        explicit WndprocDepthGuard(int &v) : d(v) { ++d; }
+        ~WndprocDepthGuard() { --d; }
+    } wndproc_depth_guard(wndproc_depth);
     if (m == WM_SIZE || m == WM_DPICHANGED || m == WM_WINDOWPOSCHANGING)
     {
         static std::atomic<unsigned> geometryLogCount{0};
@@ -537,7 +561,43 @@ LRESULT CALLBACK HkWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (!release && ((m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_KEYFIRST && m <= WM_KEYLAST && !altF4))) return 0;
         if (m == WM_INPUT) return DefWindowProcW(h, m, w, l);
     }
-    return CallWindowProcW(gameProc, h, m, w, l);
+    WNDPROC oldProc = nullptr;
+    for (SubclassSlot &s : subclassSlots)
+    {
+        if (s.hwnd.load(std::memory_order_acquire) == h)
+        {
+            oldProc = s.proc.load(std::memory_order_relaxed);
+            break;
+        }
+    }
+    if (oldProc == nullptr || oldProc == &HkWndProc)
+        return DefWindowProcW(h, m, w, l);
+    return CallWindowProcW(oldProc, h, m, w, l);
+}
+
+// Subclass one HWND at most once and remember that HWND's own previous proc.
+static void ensure_subclassed(HWND w)
+{
+    if (w == nullptr)
+        return;
+    for (SubclassSlot &s : subclassSlots)
+        if (s.hwnd.load(std::memory_order_acquire) == w)
+            return;
+    if (GetWindowLongPtrW(w, GWLP_WNDPROC) == (LONG_PTR)&HkWndProc)
+        return;
+    const WNDPROC old = (WNDPROC)SetWindowLongPtrW(w, GWLP_WNDPROC, (LONG_PTR)&HkWndProc);
+    if (old == nullptr || old == &HkWndProc)
+        return;
+    for (SubclassSlot &s : subclassSlots)
+    {
+        if (s.hwnd.load(std::memory_order_acquire) == nullptr)
+        {
+            s.proc.store(old, std::memory_order_relaxed);
+            s.hwnd.store(w, std::memory_order_release);
+            LOG("[MGPU][POV] wndproc subclassed hwnd=%p old=%p", (void *)w, (void *)old);
+            return;
+        }
+    }
 }
 
 void HookInput()
@@ -1880,6 +1940,7 @@ enum Row
     kFpsCap,
     kSplit,
     kFrameGen,
+    kXessFg,
     kP1Net,
     kP1Res,
     kP2Net,
@@ -2058,7 +2119,7 @@ void Cursor(float x, float y)
 const wchar_t *RowLabel(int r)
 {
     static const wchar_t *labels[kRows] = {
-        L"神经渲染", L"色彩", L"强度", L"模型风格", L"遍数", L"节奏", L"网络分辨率", L"角色守护", L"二次元", L"人脸遮罩", L"FPS 对齐", L"分屏对比", L"帧生成",
+        L"神经渲染", L"色彩", L"强度", L"模型风格", L"遍数", L"NR周期", L"网络分辨率", L"角色守护", L"二次元", L"人脸遮罩", L"FPS 对齐", L"分屏对比", L"DLSS FG", L"XeSS FG",
         L"P1 网络", L"P1 分辨率", L"P2 网络", L"P2 分辨率", L"P3 网络", L"P3 分辨率"};
     return labels[r];
 }
@@ -2090,7 +2151,7 @@ std::wstring RowHelp(int r, const OvSet &s, int option)
     case kPasses:
         return L"网络在自己的结果上再跑几遍，效果更强，开销随遍数增加。三遍各自使用独立的网络、工作分辨率和融合历史。";
     case kCadence:
-        return L"固定每帧运行网络，不持帧、不做异步 WARP。每一遍都消费当前帧输入，避免隔帧合成引入运动拖影和周期闪烁。";
+        return L"NR 运行周期。每1帧：每帧都完整跑 DLSS-NR，画面最稳、开销最高。每2帧：1 帧完整跑 NR，下一帧直接用当前游戏原画叠加沿真实运动向量搬运的上一份 NR 改动，中间只间隔 1 帧，拖影应比每3帧更轻，约省 1/2 网络计算。每3帧（F5 式帧复用）：1 帧完整跑 NR，随后 2 帧复用上一份改动，约省 2/3 网络计算，但拖影更明显。切换实时生效，写入 ini。";
     case kNetScale:
         return L"全局网络分辨率主控，30% 到 100%。调整后同步到当前所有遍；需要不同尺寸时，再使用下方的 P1／P2／P3 独立分辨率。";
     case kGuard:
@@ -2104,7 +2165,9 @@ std::wstring RowHelp(int r, const OvSet &s, int option)
     case kSplit:
         return L"左边原画，右边神经画面。面板打开时可以拖动画面上的分割线。";
     case kFrameGen:
-        return L"在最终神经画面之后运行副卡 DLSS 帧生成，使用真实运动向量、深度和相机输入。2x 每真实帧生成 1 帧；4x 每真实帧生成 3 帧（需驱动 DLSSG MultiFrameCount>=3，不支持时自动退回 2x）。切换后必须重启游戏才生效；默认关闭，Dynamic 不自动开启。";
+        return L"NVIDIA DLSS 帧生成独立通道：在最终神经画面之后运行副卡 DLSS FG，使用真实运动向量、深度和相机输入。2x 每真实帧生成 1 帧；4x 每真实帧生成 3 帧（需驱动 DLSSG MultiFrameCount>=3，不支持时自动退回 2x）。与 XeSS FG 互斥，开启本通道会自动关闭 XeSS FG；切换后必须重启游戏才生效。";
+    case kXessFg:
+        return L"Intel XeSS 帧生成 2x 独立通道：在副卡最终神经画面上接管 HWND 桥接交换链，由 XeLL 做低延迟 Present。需要 DcompOverlay=0（XeSS 不接受 DComp 合成交换链，运行时会自动改用桥接窗口）。与 DLSS FG 互斥，开启本通道会自动关闭 DLSS FG；切换后必须重启游戏才生效。";
     }
     return L"";
 }
@@ -2154,14 +2217,15 @@ void DrawPanel(UINT bw, UINT bh, float dt)
     OvSet s;
     ReadSet(s);
 
-    const float W = U(700), pad = U(20), rowH = U(38), labelW = U(80);
+    const float W = U(700), pad = U(20), rowH = U(38), labelW = U(92);
     // Height: header, telemetry, rows, help, footer. The per-pass rows follow the pass count.
     // 2026-11-14: the row count outgrew one column and the tail rows were buried at the
     // bottom of a screen-tall panel. Two columns: everything is visible at a glance.
     const float headH = U(52), telH = U(170), helpH = U(64), footH = U(40);
-    // Thirteen base rows (including DLSS FG) plus network/resolution per pass.
-    // Character guard, anime colour protection and NVIDIA face mask are independent.
-    const int visRows = 13 + 2 * std::clamp(s.passes, 1, 3);
+    // Fourteen base rows (including independent DLSS FG and XeSS FG channels)
+        // plus network/resolution per pass. Character guard, anime colour
+        // protection and NVIDIA face mask are independent.
+        const int visRows = 14 + 2 * std::clamp(s.passes, 1, 3);
     if (panel.focus >= visRows) panel.focus = visRows - 1;
     const int rowsLeft = (visRows + 1) / 2;   // rows in the first column; the rest go right
     const float colW = (W - pad * 2.0f) / 2.0f;
@@ -2186,7 +2250,7 @@ void DrawPanel(UINT bw, UINT bh, float dt)
     // Header: name, version, state.
     {
         const float cy = y0 + std::round((headH - LineHeight(kTitle)) * 0.5f);
-        Text(x0 + pad, cy, L"MGPU Prism 2.4", kTitle, kWhite);
+        Text(x0 + pad, cy, L"MGPU Prism 2.5（NR杀手）", kTitle, kWhite);
         const wchar_t *state;
         uint32_t mark;
         if (!s.armed)
@@ -2231,8 +2295,14 @@ void DrawPanel(UINT bw, UINT bh, float dt)
         // The primary readout is compositor delivery; game production is separate below.
         const float colW = (gx1 - gx0) / 4.0f, ly = graphY1 + U(12), vy = ly + LineHeight(kLabel);
         const float p99 = Percentile(g_stats, 0.99f), med = Percentile(g_stats, 0.5f);
-        const std::wstring labels[4] = {L"画面 FPS", L"传输帧时间", L"传输低帧", L"MGPU GPU"};
-        const std::wstring values[4] = {g_stats.presentFps > 0 ? Fmt(L"%.1f", g_stats.presentFps) : L"—",
+        const unsigned xess_fpp = mgpu::xess::frames_per_present();
+        const unsigned final_frames = xess_fpp > 1u ? xess_fpp : 1u;
+        const float final_fps = g_stats.presentFps * float(final_frames);
+        const std::wstring fps_label = final_frames > 1u
+            ? (final_frames == 2u ? L"画面 FPS (XeSS 2x)" : L"画面 FPS (XeSS)")
+            : L"画面 FPS";
+        const std::wstring labels[4] = {fps_label, L"传输帧时间", L"传输低帧", L"MGPU GPU"};
+        const std::wstring values[4] = {final_fps > 0 ? Fmt(L"%.1f", final_fps) : L"—",
                                         med > 0 ? Fmt(L"%.1f ms", med) : L"—", p99 > 0 ? Fmt(L"%.0f", 1000.0 / p99) : L"—",
                                         g_stats.tsOk && g_stats.evalMs > 0 ? Fmt(L"%.1f ms", g_stats.evalMs) : L"—"};
         for (int i = 0; i < 4; ++i)
@@ -2563,6 +2633,7 @@ void DrawPanel(UINT bw, UINT bh, float dt)
             {
                 if (want == 1 || want == 2)
                 {
+                    const bool xess_was_on = mgpu::gpu1::ui_ini_read("XeSSFG", 0) == 1;
                     // Official 0.6.0 DLSS-FG defaults. Dynamic stays as the user
                     // configured it; this switch never enables it implicitly.
                     (void)mgpu::gpu1::ui_ini_write("FGMulti", 2);
@@ -2574,24 +2645,64 @@ void DrawPanel(UINT bw, UINT bh, float dt)
                     (void)mgpu::gpu1::ui_ini_write("FGSkipJump", 0);
                     (void)mgpu::gpu1::ui_ini_write("FGX", want == 2 ? 4 : 2);
                     (void)mgpu::gpu1::ui_ini_write("FrameGen", 4);
-                    Toast(want == 2 ? L"帧生成 4x 已保存，重启游戏后生效" : L"帧生成 2x 已保存，重启游戏后生效", kCaution, 3.0);
+                    // The two frame-generation channels share one Present path and are mutually exclusive.
+                    (void)mgpu::gpu1::ui_ini_write("XeSSFG", 0);
+                    Toast(xess_was_on ? (want == 2 ? L"DLSS FG 4x 已保存，XeSS FG 已关闭，重启游戏后生效" : L"DLSS FG 2x 已保存，XeSS FG 已关闭，重启游戏后生效")
+                                      : (want == 2 ? L"DLSS FG 4x 已保存，重启游戏后生效" : L"DLSS FG 2x 已保存，重启游戏后生效"), kCaution, 3.0);
                 }
                 else
                 {
                     (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
-                    Toast(L"帧生成已关闭，重启游戏后生效", kCaution, 3.0);
+                    Toast(L"DLSS FG 已关闭，重启游戏后生效", kCaution, 3.0);
+                }
+            }
+            if (focused) panel.hoverOption = hover;
+            break;
+        }
+        case kXessFg: {
+            const int cur = mgpu::gpu1::ui_ini_read("XeSSFG", 0) == 1 ? 1 : 0;
+            clicked = Segments(r, cx1 - U(120), sy, cx1, sh, {L"关", L"2x"}, cur, 3, 0, &hover, dt, true);
+            int want = clicked;
+            if (keyStep) want = step > 0 ? 1 : 0;
+            if (focused && in.enter) want = cur ? 0 : 1;
+            if (want >= 0 && want != cur)
+            {
+                if (want == 1)
+                {
+                    const bool dlss_was_on = mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4;
+                    // XeSS-FG is a separate channel from DLSS FG, but only one may own Present.
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
+                    (void)mgpu::gpu1::ui_ini_write("XeSSMultiplier", 2);
+                    (void)mgpu::gpu1::ui_ini_write("XeSSFG", 1);
+                    Toast(dlss_was_on ? L"XeSS FG 2x 已保存，DLSS FG 已关闭，重启游戏后生效"
+                                      : L"XeSS FG 2x 已保存，重启游戏后生效", kCaution, 3.0);
+                }
+                else
+                {
+                    (void)mgpu::gpu1::ui_ini_write("XeSSFG", 0);
+                    Toast(L"XeSS FG 已关闭，重启游戏后生效", kCaution, 3.0);
                 }
             }
             if (focused) panel.hoverOption = hover;
             break;
         }
         case kCadence: {
-            if (n.cadence != 1)
+            const int cur = n.cadence == 2 ? 1 : (n.cadence == 3 ? 2 : 0);
+            clicked = Segments(r, cx1 - U(220), sy, cx1, sh, {L"每1帧", L"每2帧", L"每3帧"}, cur, 2, 0, &hover, dt, true);
+            int want = clicked;
+            if (keyStep) want = (cur + (step > 0 ? 1 : 2)) % 3;
+            if (focused && in.enter) want = (cur + 1) % 3;
+            if (want >= 0)
             {
-                n.cadence = 1;
-                changed = true;
+                const int nv = want == 0 ? 1 : (want == 1 ? 2 : 3);
+                if (n.cadence != nv)
+                {
+                    n.cadence = nv;
+                    changed = true;
+                    (void)mgpu::gpu1::ui_ini_write("NRCadence", nv);
+                }
             }
-            clicked = Segments(r, cx1 - U(120), sy, cx1, sh, {L"每帧"}, 0, 1, 0, &hover, dt);
+            if (focused) panel.hoverOption = hover;
             break;
         }
         }
@@ -3258,7 +3369,7 @@ Chain *Bind(IDXGISwapChain *sc, ID3D12CommandQueue *q)
             mgpu::gpu1::dcomp_game_hwnd() != nullptr)
         {
             gameWnd = (HWND)mgpu::gpu1::dcomp_game_hwnd();
-            gameProc = (WNDPROC)SetWindowLongPtrW(gameWnd, GWLP_WNDPROC, (LONG_PTR)&HkWndProc);
+            ensure_subclassed(gameWnd);
         }
         return c;
     }
@@ -3324,7 +3435,7 @@ Chain *Bind(IDXGISwapChain *sc, ID3D12CommandQueue *q)
     if (input_wnd != nullptr && input_wnd != gameWnd)
     {
         gameWnd = input_wnd;
-        gameProc = (WNDPROC)SetWindowLongPtrW(gameWnd, GWLP_WNDPROC, (LONG_PTR)&HkWndProc);
+        ensure_subclassed(gameWnd);
     }
     return c;
 }

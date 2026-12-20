@@ -156,12 +156,26 @@ namespace
         switch (msg)
         {
         case WM_NCHITTEST:
-            // WS_EX_TRANSPARENT alone does not guarantee click-through for a
-            // D3D window. While Prism is closed, explicitly pass the hit-test
-            // to the game beneath the neural picture. Menu input stays normal.
-            if (!mgpu::poverlay::panel_open() && !mgpu::gpu1::dcomp_overlay_mode())
+            // DcompOverlay=1 is the hidden-window ghost path; the picture lives
+            // on the game's own window, so there is nothing to hit-test here.
+            // DcompOverlay=0 is a real, separate window: it must RECEIVE the
+            // click (and refuse activation via WM_MOUSEACTIVATE/NOACTIVATE)
+            // instead of being transparent, otherwise the click falls through
+            // to Explorer on the second monitor and steals foreground from
+            // the game - the "mouse dead while looking at the neural picture"
+            // failure. Return HTCLIENT so the click is consumed by us without
+            // activating the bridge window.
+            if (!mgpu::poverlay::panel_open() && mgpu::gpu1::dcomp_overlay_mode())
                 return HTTRANSPARENT;
             return DefWindowProcW(hWnd, msg, wParam, lParam);
+        case WM_MOUSEACTIVATE:
+            // Closed: a click on the picture must never pull activation onto
+            // this window; it belongs to the game underneath. Open: let the
+            // click activate Prism so its mouse controls work even when the
+            // hotkey was pressed while another window had focus.
+            if (!mgpu::poverlay::panel_open() && !mgpu::gpu1::dcomp_overlay_mode())
+                return MA_NOACTIVATE;
+            return MA_ACTIVATE;
         case WM_CLOSE:
             mgpu::diag::info("[MGPU][T4] WM_CLOSE - the bridge window was closed by the user; "
                              "signalling bridge shutdown (the game is not affected)");
@@ -177,6 +191,31 @@ namespace
         }
     }
 
+    // Return activation to the real game window. The worker thread owns the
+    // bridge window and may be the current foreground thread, so attach to the
+    // foreground queue first: without that, SetForegroundWindow can be refused
+    // by the Windows foreground lock and the NOACTIVATE bridge stays on top as
+    // the foreground window, swallowing game mouse input.
+    void give_focus_to_game(HWND root)
+    {
+        if (root == nullptr || !IsWindow(root)) return;
+        HWND fg = GetForegroundWindow();
+        if (fg == root) return;
+        const DWORD my_tid = GetCurrentThreadId();
+        const DWORD fg_tid = fg != nullptr ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD root_tid = GetWindowThreadProcessId(root, nullptr);
+        const bool a1 = fg_tid != 0 && fg_tid != my_tid &&
+                        AttachThreadInput(my_tid, fg_tid, TRUE) != 0;
+        const bool a2 = root_tid != 0 && root_tid != my_tid &&
+                        AttachThreadInput(my_tid, root_tid, TRUE) != 0;
+        ShowWindow(root, SW_SHOWNA);
+        BringWindowToTop(root);
+        SetForegroundWindow(root);
+        SetFocus(root);
+        if (a2) AttachThreadInput(my_tid, root_tid, FALSE);
+        if (a1) AttachThreadInput(my_tid, fg_tid, FALSE);
+    }
+
     // Independent neural window: keep the picture visible without trapping the
     // game's mouse. Prism owns input only while visible; during normal play the
     // window is topmost but transparent to hit-testing and the game is foreground.
@@ -185,42 +224,105 @@ namespace
         static bool initialized = false;
         static bool was_open = false;
         static bool was_external = false;
+        static bool focus_reclaim_said = false;
         if (!active || hwnd == nullptr)
         {
             initialized = false;
+            focus_reclaim_said = false;
             return;
         }
         const bool open = mgpu::poverlay::panel_open();
         HWND game = reinterpret_cast<HWND>(mgpu::gpu1::dcomp_game_hwnd());
         HWND root = game != nullptr ? GetAncestor(game, GA_ROOT) : nullptr;
         HWND foreground = GetForegroundWindow();
+        // Never leave a closed Prism window as the foreground owner. This can
+        // happen after closing the panel (or after clicking the picture): the
+        // bridge is NOACTIVATE/TRANSPARENT, so it cannot pass keys or mouse to
+        // the game while it owns activation. Hand focus back to the game.
+        if (initialized && !open && foreground == hwnd && root != nullptr)
+        {
+            give_focus_to_game(root);
+            foreground = GetForegroundWindow();
+            if (!focus_reclaim_said)
+            {
+                char m[256];
+                snprintf(m, sizeof m,
+                         "[MGPU][NEURAL-INPUT] closed bridge was foreground; returned activation "
+                         "to the game window %p (now fg %p).",
+                         (void *)root, (void *)foreground);
+                mgpu::diag::info(m);
+                focus_reclaim_said = true;
+            }
+        }
+        if (foreground == root) focus_reclaim_said = false;
         const bool external = foreground != nullptr && foreground != hwnd &&
                               (root == nullptr || foreground != root);
+        if (!open)
+        {
+            // Closed: the picture MUST stay NOACTIVATE and never own foreground.
+            // DcompOverlay=1 (ghost mode) is drawn over the game's own window,
+            // so it also stays click-through. DcompOverlay=0 is a separate
+            // window on a second monitor: keep WS_EX_TRANSPARENT OFF so clicks
+            // are consumed by this window (WM_NCHITTEST returns client) while
+            // WS_EX_NOACTIVATE + WM_MOUSEACTIVATE/MA_NOACTIVATE prevent them
+            // from activating it. Clicks therefore cannot fall through to the
+            // desktop/Explorer and take foreground away from the game.
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            LONG_PTR want = ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            if (mgpu::gpu1::dcomp_overlay_mode()) want |= WS_EX_TRANSPARENT;
+            else                                  want &= ~WS_EX_TRANSPARENT;
+            if (ex != want)
+            {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+                SetWindowPos(hwnd, external ? HWND_NOTOPMOST : HWND_TOPMOST,
+                             0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                mgpu::diag::info(mgpu::gpu1::dcomp_overlay_mode()
+                    ? "[MGPU][NEURAL-INPUT] Prism closed: enforced click-through/NOACTIVATE on the neural window."
+                    : "[MGPU][NEURAL-INPUT] Prism closed: enforced NOACTIVATE click-consuming window (no pass-through to desktop).");
+            }
+        }
         if (!initialized || open != was_open || external != was_external)
         {
             LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if (open) ex &= ~WS_EX_TRANSPARENT;
-            else      ex |= WS_EX_TRANSPARENT;
-            ex |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            // Open: Prism needs normal hit-testing AND activation, otherwise a
+            // click on the panel is ignored (NOACTIVATE) or never reaches the
+            // panel if focus was elsewhere. Closed: ghost mode stays
+            // click-through; separate-window mode stays click-consuming but
+            // NOACTIVATE so the game keeps keyboard/mouse focus.
+            const bool ghost = mgpu::gpu1::dcomp_overlay_mode();
+            if (open) ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+            else
+            {
+                ex |= WS_EX_NOACTIVATE;
+                if (ghost) ex |= WS_EX_TRANSPARENT;
+                else       ex &= ~WS_EX_TRANSPARENT;
+            }
+            ex |= WS_EX_TOOLWINDOW;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+            if (!open) flags |= SWP_NOACTIVATE;
             SetWindowPos(hwnd, external ? HWND_NOTOPMOST : HWND_TOPMOST,
-                         0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                         0, 0, 0, 0, flags);
             if (!external)
             {
                 if (open)
                 {
+                    // Do NOT steal foreground here: clicking the panel raises
+                    // WM_MOUSEACTIVATE -> MA_ACTIVATE while open, so the panel
+                    // can be used, but closing it can never strand activation
+                    // on the bridge window (the old mouse-dead failure).
                     BringWindowToTop(hwnd);
-                    SetForegroundWindow(hwnd);
                 }
                 else if (root != nullptr)
                 {
-                    SetForegroundWindow(root);
+                    give_focus_to_game(root);
                 }
             }
             mgpu::diag::info(open
-                ? "[MGPU][NEURAL-INPUT] Prism open: neural window owns the mouse."
-                : "[MGPU][NEURAL-INPUT] Prism closed: neural picture is topmost and clicks pass through to the game.");
+                ? "[MGPU][NEURAL-INPUT] Prism open: neural window accepts panel clicks."
+                : (ghost
+                    ? "[MGPU][NEURAL-INPUT] Prism closed: neural picture is topmost and clicks pass through to the game."
+                    : "[MGPU][NEURAL-INPUT] Prism closed: neural window is topmost, consumes clicks and refuses activation."));
             initialized = true;
             was_open = open;
             was_external = external;
@@ -1239,9 +1341,7 @@ namespace
                     }
                 }
 
-                sync_neural_input(hwnd,
-                    manual_runs != 0 && !mgpu::gpu1::probes_enabled() &&
-                    !mgpu::gpu1::dcomp_overlay_mode());
+                sync_neural_input(hwnd, !mgpu::gpu1::dcomp_overlay_mode());
 
                 // The colour must animate: a static clear cannot
                 // distinguish "presenting" from "presented once and hung."
@@ -1526,11 +1626,11 @@ namespace
                 if (!mgpu::gpu1::stream_present_gate(4))
                     continue;
 
-                // R341 (FrameGen=4): the pacing thread presents this frame (generated first, real half an
-                // interval later). With NR off no new fg::record() arrives, so the worker MUST
-                // present the live transported input itself; handing off here used to freeze on
-                // the last generated pair forever.
-                const bool r341_paced = mgpu::gpu1::stream_neural_enabled() && mgpu::fg::handoff(cr, cg, cb);
+                // R341 (FrameGen=4): the pacing thread presents this frame when FG is on,
+                // whether or not NR is producing a picture - gpu1_context records the live
+                // game frame into FG when neural is off. fg::handoff returns false when FG
+                // is off, so the normal presenter takes over unchanged.
+                const bool r341_paced = mgpu::fg::handoff(cr, cg, cb);
 
                 if (!r341_paced && !mgpu::gpu1::present_frame(cr, cg, cb))
                 {
