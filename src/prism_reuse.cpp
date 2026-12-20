@@ -157,35 +157,31 @@ Warped WarpEdit(int2 p, float2 uv, float2 q, float curD, float yLo, float yHi, b
   r.movedTrust = 0.0;
   if (gHistory == 0) return r;
   bool onScreen = all(q >= 0.0) && all(q <= 1.0);
+  if (!onScreen) return r;
 
-  float3 own = float3(0.0, 0.0, 0.0);
-  float trust = 0.0;
-  if (onScreen)
+  float2 hp = q * float2(gW, gH) - 0.5;
+  int2 h0 = int2(floor(hp));
+  float2 hf = hp - floor(hp);
+  float3 sum = float3(0.0, 0.0, 0.0);
+  float wsum = 0.0;
+  [unroll] for (int k = 0; k < 4; ++k)
   {
-    float2 hp = q * float2(gW, gH) - 0.5;
-    int2 h0 = int2(floor(hp));
-    float2 hf = hp - floor(hp);
-    float3 sum = float3(0.0, 0.0, 0.0);
-    float wsum = 0.0;
-    [unroll] for (int k = 0; k < 4; ++k)
-    {
-      int2 o = int2(k & 1, k >> 1);
-      int2 t = ClampPx(h0 + o);
-      float wb = (o.x ? hf.x : 1.0 - hf.x) * (o.y ? hf.y : 1.0 - hf.y);
-      float2 g = gPrevGuide.Load(int3(t, 0)).rg;
-      float4 he = fromShown ? gPrevShown.Load(int3(t, 0)) : gPrevEditOrNeural.Load(int3(t, 0));
-      float wd = gDepthValid != 0
-          ? saturate((2.0 * gDepthTol - RelDepth(g.x, curD)) / max(gDepthTol, 1e-5)) : 1.0;
-      float outside = Outside(g.y, yLo, yHi);
-      float wc = saturate((gColourTol - outside) / max(0.5 * gColourTol, 1e-4));
-      float w = wb * wd * wc * saturate(he.a);
-      sum += he.rgb * w;
-      wsum += w;
-    }
-    trust = saturate(wsum);
-    own = wsum > 1e-4 ? sum / wsum : float3(0.0, 0.0, 0.0);
-    own = clamp(own, -65504.0, 65504.0);
+    int2 o = int2(k & 1, k >> 1);
+    int2 t = ClampPx(h0 + o);
+    float wb = (o.x ? hf.x : 1.0 - hf.x) * (o.y ? hf.y : 1.0 - hf.y);
+    float2 g = gPrevGuide.Load(int3(t, 0)).rg;
+    float4 he = fromShown ? gPrevShown.Load(int3(t, 0)) : gPrevEditOrNeural.Load(int3(t, 0));
+    float wd = gDepthValid != 0
+        ? saturate((2.0 * gDepthTol - RelDepth(g.x, curD)) / max(gDepthTol, 1e-5)) : 1.0;
+    float outside = Outside(g.y, yLo, yHi);
+    float wc = saturate((gColourTol - outside) / max(0.5 * gColourTol, 1e-4));
+    float w = wb * wd * wc * saturate(he.a);
+    sum += he.rgb * w;
+    wsum += w;
   }
+  float trust = saturate(wsum);
+  float3 own = wsum > 1e-4 ? sum / wsum : float3(0.0, 0.0, 0.0);
+  own = clamp(own, -65504.0, 65504.0);
 
   float3 norm = own;
   float totalTrust = trust;
@@ -339,63 +335,35 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID)
         // answer tells how much of this picture had detail to move.
         Warped ps = WarpEdit(p, uv, q, curD, yLo, yHi, true);
         movedTrust = ps.movedTrust;
-        if (ps.trust <= 1e-4)
+        float a = saturate(gSpreadAmount) * ps.trust;
+        if (a > 1e-4)
         {
-          // No trackable/fillable history here (typically a screen-edge pixel
-          // whose MV leaves the frame). Reuse frames can only show base at this
-          // pixel, so gate the fresh edit too instead of injecting an isolated
-          // full-NR spike that alternates with base on the next frames.
-          dispEff = float3(0.0, 0.0, 0.0);
-          shownTrust = 0.0;
+          dispEff = lerp(dispEff, ps.norm * ps.trust, a);
+          shownTrust = lerp(newTrust, ps.trust, a);
         }
-        else
+        else if (gF0 > 0.0 && ps.trust > 1e-4)
         {
-          const float cov = ps.trust;
-          float a = saturate(gSpreadAmount) * cov;
-          if (a > 1e-4)
-          {
-            dispEff = lerp(dispEff * cov, ps.norm * cov, a);
-            shownTrust = cov * lerp(newTrust, cov, a);
-          }
-          else if (gF0 > 0.0)
-          {
-            // F5 Steady (full frames): pull the fresh answer toward the moved
-            // previous detail, with a one-8-bit-step dead zone, so full and
-            // reused frames differ less and the picture does not pump.
-            float amount = saturate(gF0) * cov;
-            float3 estimate = ps.norm * cov;
-            float dead = saturate(gF1);
-            float3 apart = dead > 0.0
-                ? smoothstep(dead, 2.0 * dead, abs(estimate - dispEff)) : float3(1.0, 1.0, 1.0);
-            float3 pull = lerp(float3(cov, cov, cov), float3(amount, amount, amount), apart);
-            dispEff = lerp(dispEff * cov, estimate, pull);
-            shownTrust = cov * newTrust;
-            steadyOn = true;
-          }
-          else
-          {
-            dispEff *= cov;
-            shownTrust *= cov;
-          }
+          // F5 Steady (full frames): pull the fresh answer toward the moved
+          // previous detail, with a one-8-bit-step dead zone, so full and
+          // reused frames differ less and the picture does not pump.
+          float amount = saturate(gF0) * ps.trust;
+          float3 estimate = ps.norm * ps.trust;
+          float dead = saturate(gF1);
+          float3 apart = dead > 0.0
+              ? smoothstep(dead, 2.0 * dead, abs(estimate - dispEff)) : float3(1.0, 1.0, 1.0);
+          float3 pull = lerp(float3(ps.trust, ps.trust, ps.trust), float3(amount, amount, amount), apart);
+          dispEff = lerp(dispEff, estimate, pull);
+          steadyOn = true;
         }
       }
       else if (gSpreadAmount > 0.0)
       {
         Warped ps = WarpEdit(p, uv, q, curD, yLo, yHi, true);
-        const float cov = ps.trust;
-        if (cov <= 1e-4)
+        float a = saturate(gSpreadAmount) * ps.trust;
+        if (a > 1e-4)
         {
-          // Match the launch frame's history-availability gate so an edge
-          // pixel that cannot be carried or filled shows base consistently on
-          // both full and reuse frames (no full-NR vs base alternation).
-          dispEff = float3(0.0, 0.0, 0.0);
-          shownTrust = 0.0;
-        }
-        else
-        {
-          float a = saturate(gSpreadAmount) * cov;
-          dispEff = lerp(dispEff * cov, ps.norm * cov, a);
-          shownTrust = cov * lerp(newTrust, cov, a);
+          dispEff = lerp(dispEff, ps.norm * ps.trust, a);
+          shownTrust = lerp(newTrust, ps.trust, a);
         }
       }
     }
