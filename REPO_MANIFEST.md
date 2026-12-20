@@ -1,4 +1,4 @@
-# MGPU Prism 2.5.1（NR杀手）仓库内容与发布清单
+# MGPU Prism 2.5（NR杀手）仓库内容与发布清单
 
 ## 文档
 
@@ -14,7 +14,7 @@
 
 ## 源码与资源
 
-- `src`：2.5.1 插件完整源码（含屏幕边缘 Fill 与历史覆盖度门控），包括 `prism_reuse.cpp`（Lumenite 光流 + Prism Carry v2）、`prism_bidi.cpp`、`fg_xess.cpp` 及保留的诊断路径；`src/xess_sdk` 为 XeSS-FG 接口头文件（Intel XeSS 许可）。
+- `src`：2.5 插件完整源码，包括 `prism_reuse.cpp`（Lumenite 光流 + Prism Carry v2）、`prism_bidi.cpp`、`fg_xess.cpp` 及保留的诊断路径；`src/xess_sdk` 为 XeSS-FG 接口头文件（Intel XeSS 许可）。
 - `ext/reshade`：ReShade 公开 add-on 头文件及许可。
 - `third_party/minhook`：MinHook 源码与许可。
 - `third_party/mgpu_native_input/include`：本分支 native-input ABI 头文件。

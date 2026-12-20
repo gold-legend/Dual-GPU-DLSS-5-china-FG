@@ -6,17 +6,6 @@
 
 > **实验性预发布版本。** 不承诺所有游戏兼容、所有显卡组合零闪烁／零拖影或固定性能提升。当前实机验收记录来自《白银之城》；《GTA6》与《异环》作为首要适配目标和本地参数对照保留，仍需各自实机验证。优先用于离线单机。
 
-## 2.5.1 更新：四周闪烁修复与 78% 画面干净度
-
-2.5.1 基于《剑星》实机日志定位并修复了“闪烁只集中在显示器四周”的问题：
-
-- **现象到代码路径**：异步复用帧通过 `q = uv + MotionUv(uv)` 取上一帧；相机移动时，屏幕边缘像素的 `q` 很容易越出 `[0,1]`。旧版 `WarpEdit()` 对越界像素直接返回 `trust=0`，而完整 NR 帧在边缘仍显示 100% 新 edit，于是边缘每 2／3 帧在“满 NR”和“仅 base”之间交替，中心区域却正常。
-- **新思路一：越界转同深度 F5 Fill**。`q` 越界时不再丢弃历史，而是进入 F5 Fill，在画面内侧寻找同深度同表面残差；边缘像素重新得到可复用历史。
-- **新思路二：完整帧与复用帧统一使用历史覆盖度门控**。令 `cov = ps.trust`，两边都用同一 `cov` 缩放本次显示的 edit 幅度：`cov≈0` 时两侧都显示 base；`cov` 部分有效时同比例缩放；中心 `cov≈1` 时继续运行原有 F5 Spread 异步复用，不退回每 1 帧。
-- **异步节奏保持**：`ReuseGuardMaxDropped=0` 关闭 `MotionGuard` 锁存，避免 dropped 偏高时整帧退回同步 NR；日志保持 `engine=F5-detail`、`guard=0.000/OFF`、`motion=REAL`。
-- **实机验收**：《剑星》4K、RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，`Passes=3`、`NRCadence=3`、`NRScale1/2/3=0.74`、`PrismX1=1`；用户实机验收画面干净度达到 **78%**（2.5 基线约 70%），四周周期性闪烁消失，中心异步复用保持生效。
-- **当前构建**：`nvngx.dll_mgpu_bridge.addon64` SHA-256 `D7E34EDADBC582CDD0930C59060877B9F4FE789EC3AD2FF7CA4D698CA808C717`。
-
 ## 一、工作流程
 
 Prism 2.5 的主路径如下：
@@ -95,9 +84,9 @@ Prism 2.5 的主路径如下：
 - **稳定约束**：完整帧 `Steady=0.50`、`PrismBand=±0.06` 档窄带限制只压偏差，不整段拉旧值；`PrismStability=0.30` 控制 carry 扩散强度，`ReuseGuardMaxDropped=0.0` 关闭额外丢弃门限。
 - 这套“保存—落地—追踪”流程，避免新 NR 与上一轮复用画面在同帧硬切造成整屏闪烁；这是 2.5 画质改善的核心之一。
 
-### 3. F5 细节复用基础与 2.5.1 活动路径
+### 3. F5 细节复用基础与路径边界
 
-Prism 2.5.1 在《剑星》实机验证的活动路径是 **F5-detail + F5 Spread + 游戏真实运动向量**（日志 `engine=F5-detail`、`motion=REAL`）：保留 OptiScaler F5 风格的 `log2` 细节编辑量复用、深度校验与同深度 F5 Fill；2.5.1 新增越界转 Fill 与 `cov = ps.trust` 历史覆盖度门控，解决屏幕边缘在完整帧／复用帧之间的幅度交替。Prism Carry v2 与 GPU1 Lumenite 光流代码仍保留在源码中作为可选／实验路径，但本次 78% 验收配置不依赖该路径。`adaptive_cad1`（NRCadence=1 连续光流补帧）仍因大面积波浪而不包含在发布配置中。
+Prism 2.5 底层仍保留 OptiScaler F5 风格的 `log2` 细节编辑量复用与深度门控；2.5 在其上叠加 Prism Carry 两段式落地与 GPU1 光流。先前的 `adaptive_cad1`（NRCadence=1 自适应光流补帧）与复用置信度门控都因实机出现大波浪或收益不足而回退，不包含在发布源码中。
 
 ### 4. 实验算法（默认关闭）
 
@@ -123,8 +112,7 @@ Prism 2.5.1 在《剑星》实机验证的活动路径是 **F5-detail + F5 Sprea
 - `captures=5523` 与 `composes=10800` 的比例约 `1:1.96`，对应 `NRCadence=3` 的“1 次完整 NR + 2 次 Prism 复用”节奏。
 - `engine=PRISM`、`motion=FLOW` 证明复用帧使用的是 GPU1 自算 Lumenite 光流，不是游戏 MV 或 Prism fg_pair_flow 冒充。
 - FG 计数约 `handoffs ≈ generated ≈ presented-gen ≈ presented-real`，`errors=0`、`invalid-input=0`，说明 2x DLSS FG 路径稳定生成并提交。
-- 2.5 历史基线：`NRCadence=3` 下大波浪消失，画面达到目标观感的约 **70%**；剩余差距主要在高速转动新露出区域、遮挡边缘与 `/4` 光流场造成的细节锐度。
-- **2.5.1《剑星》实机验收**：4K、3070 Ti + 5060 Ti、`Passes=3`、`NRCadence=3`、`NRScale1/2/3=0.74`、`PrismX1=1`、`ReuseGuardMaxDropped=0`；日志为 `engine=F5-detail`、`guard=0.000/OFF`、`motion=REAL`。用户实机确认四周闪烁消失，画面干净度到达 **78%**（较 2.5 基线约 70% 提升约 7–8 个百分点）。
+- 用户实机观感：`NRCadence=3` 下大波浪消失，画面达到目标观感的约 **70%**；剩余差距主要在高速转动新露出区域、遮挡边缘与 `/4` 光流场造成的细节锐度。
 - 这些是单机单游戏记录，不是 GTA6／异环／跨硬件兼容性证明；PresentMon 独立显示对照、长时间稳定性与多游戏验收仍未完成。
 
 更多边界见[实测与验收边界](RESULTS.md)。
@@ -172,8 +160,8 @@ Prism 2.5.1 在《剑星》实机验证的活动路径是 **F5-detail + F5 Sprea
 
 以下文件是本机实机配置快照，用于玩家对照，不代表所有机器都应照抄。先退出游戏，把目标文件复制为游戏 exe 旁的 `mgpu.ini`；替换前保留自己的配置。
 
-- **[白银之城本地参数](configs/silver-palace.ini)**：本次 Prism 2.5 实机验收快照。RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，4K，`Depth=1`、`MVec=3`、`DepthInverted=1`、`Passes=1`、`NRScale=0.51`、`NRCadence=3`、`PrismCarry=1`、`PrismStability=0.30`、`PrismSteady=0.50`、`PrismBand=0.06`、`FrameGen=4`、`FGX=2`、`FGMulti=2`、`FGPairFlow=1`、`FGRealMV=1`、`DcompOverlay=1`、`PanelOverPicture=1`。**不要把这个配置的 `NRCadence` 改成 1。**
-- **[剑星本地参数](configs/stellar-blade.ini)**：2.5.1 的 78% 实机验收快照。RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，4K，`Passes=3`、`NRCadence=3`、`NRScale1/2/3=0.74`、`NRPreset1/2/3=1`、`PrismX1=1`、`NRVectors=chain`、`PrismNRVecZero=0`、`ReuseGuardMaxDropped=0`、`FrameGen=4`、`FGX=2`、`FGMulti=2`。`FrameCap=115`、`Perf11=1`、`FGInstr=1`、`LatSplit=1` 为本地测试值，不是通用推荐。发布包默认 `mgpu.ini` 即采用此快照。
+- **[白银之城本地参数](configs/silver-palace.ini)**：本次 Prism 2.5 实机验收快照。RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，4K，`Depth=1`、`MVec=3`、`DepthInverted=1`、`Passes=1`、`NRScale=0.74`、`NRCadence=3`、`PrismCarry=1`、`PrismStability=0.30`、`PrismSteady=0.50`、`PrismBand=0.06`、`FrameGen=4`、`FGX=2`、`FGMulti=2`、`FGPairFlow=1`、`FGRealMV=1`、`DcompOverlay=1`、`PanelOverPicture=1`。**不要把这个配置的 `NRCadence` 改成 1。**
+- **[剑星本地参数](configs/stellar-blade.ini)**：RTX 3070 Ti 渲染 + RTX 5060 Ti 神经处理，4K，三遍串行网络的本地对照快照；NR 保留真实游戏向量，`NRVectors=chain`、`PrismNRVecZero=0`，FG 4x。文件故意不写 `FGPairFlow`，用于对照全局缺省开启规则。`FrameCap=115`、`Perf11=1`、`FGInstr=1`、`LatSplit=1` 为测试值，不是通用推荐。
 - **[异环本地参数](configs/yihuan.ini)**：保留该游戏的 NR 零向量路线，`MVecTap=0`、`MVecLearned=99`；`FGPairFlow=1` 是 FG 独立运动来源，不改变 NR 的每游戏向量选择。另附 `configs/yihuan_finish_grade.ini` 的 17 项自定义调色。
 
 本地化参数已验证：三份配置关键开关与本机 `mgpu.ini` 一致；`silver-palace.ini` 新增的 `PrismCarry`、`NRCadence`、`PrismStability`、`PrismSteady`、`PrismBand`、`ReuseGuardMaxDropped` 键均存在于解析器且值在合法范围。以上快照只说明对应实机配置和运行验证条件，不承诺其他机器无闪烁、无拖影或相同帧率。
@@ -181,7 +169,7 @@ Prism 2.5.1 在《剑星》实机验证的活动路径是 **F5-detail + F5 Sprea
 ## 九、已知问题与使用边界
 
 - `NRCadence=1` 在连续光流补帧下会累积误差并产生大面积波浪；发布默认必须使用 `NRCadence=3`（或回退到 2）。
-- 2.5.1 修复的是**屏幕边缘**在完整帧与复用帧之间的周期闪烁；中心区域仍依赖 F5 Spread 异步复用，画面干净度实机验收为 **78%**，不是零闪烁或 100% 完美。若改用 Prism Carry／Lumenite 光流实验路径，仍是屏幕空间光流，无法恢复屏幕外几何。
+- 光流是屏幕空间、`/4` 网格估计：遮挡背后和屏幕外新露出区域无法真正恢复，高速转动边缘与细节锐度仍有限；当前观感约达到目标的 70%。
 - 不声称“所有场景零闪烁／零拖影”；DLSS FG 自身还可能产生果冻、遮挡或细小物体伪影。
 - 运行中不要修改游戏分辨率、DLSS 模式或会重建交换链的选项；先退出再修改。
 - 注入、窗口 hook 与第三方覆盖层可能触发反作弊；在线游戏账号风险由使用者承担。
@@ -193,7 +181,7 @@ Prism 2.5.1 在《剑星》实机验证的活动路径是 **F5-detail + F5 Sprea
 核心实现：
 
 ```text
-src/prism_reuse.cpp        F5-detail + F5 Spread 异步复用、边缘同深度 Fill、历史覆盖度门控；含 Lumenite 光流与 Prism Carry 实验路径
+src/prism_reuse.cpp        GPU1 Lumenite 光流 + Prism Carry v2 复用 / F5 细节复用
 src/prism_reuse.hpp        复用模块接口与配置
 src/prism_bidi.cpp         双向两侧复用实验路径
 src/fg_xess.cpp            GPU1 XeSS FG 2x 实验路径
@@ -207,7 +195,7 @@ src/poverlay.cpp           独立中文面板与叠加层
 src/worker.cpp             神经开关与呈现线程交接
 ```
 
-2.5.1 发布副本由当前源码经 CMake + Visual Studio 17 2022 Release 编译；`mgpu_bridge.addon64` SHA-256 为 `D7E34EDADBC582CDD0930C59060877B9F4FE789EC3AD2FF7CA4D698CA808C717`（含 overlay panel），实机日志正常加载 `engine=F5-detail`、`guard=0.000/OFF`、`motion=REAL`。构建工具、依赖获取和复现边界见[构建说明](BUILD.md)。源码包不附带 NVIDIA SDK 头文件；构建者需阅读官方许可后运行 `tools/fetch_ngx_headers.ps1` 获取固定版本。
+发布副本已独立完成 CMake + Visual Studio 17 2022 Release 构建验证（`mgpu_bridge.addon64` SHA-256 `D3E2A367FF048B31D586D2BF5716908331C7D53B0F617F864322B00964B1273F`，含 overlay panel），内置 Prism shader 已通过 `fxc cs_5_0 /O3` 校验。构建工具、依赖获取和复现边界见[构建说明](BUILD.md)。源码包不附带 NVIDIA SDK 头文件；构建者需阅读官方许可后运行 `tools/fetch_ngx_headers.ps1` 获取固定版本。
 
 ## 十一、致谢与授权
 
@@ -221,6 +209,6 @@ src/worker.cpp             神经开关与呈现线程交接
 
 ## 发布文件
 
-- `MGPU-Prism-2.5.1-Runtime.zip`：2.5.1 插件、当前《剑星》78% 快照配置、深度 tap、中文安装说明与许可。
-- `MGPU-Prism-2.5.1-Source.zip`：可审阅源码、构建脚本、测试、本地参数与文档。
+- `MGPU-Prism-2.5-Runtime.zip`：插件、默认配置、深度 tap、中文安装说明与许可。
+- `MGPU-Prism-2.5-Source.zip`：可审阅源码、构建脚本、测试、本地参数与文档。
 - `SHA256SUMS.txt`：附件完整性校验。
