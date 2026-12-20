@@ -1,5 +1,20 @@
-MGPU PRISM FG 2.0 - INSTALL
----------------------------
+MGPU PRISM 2.5 (NR KILLER) - INSTALL
+------------------------------------
+
+Prism 2.5 adds GPU1 Lumenite optical flow and Prism Carry v2 two-stage reuse
+(NRCadence=3 stable default: 1 full NR anchor + 2 reuse frames). Do not set
+NRCadence=1 with this build. See README.md section 4 for the flow algorithm and
+THIRD_PARTY.md / licenses/LumeniteFX-AGNYA.txt for LumeniteFX attribution.
+
+IMPORTANT (mouse input, fixed in this build): the default single-monitor
+configuration uses DcompOverlay=1 + PanelOverPicture=1. The neural picture is
+composed onto the game's own window, so the game receives mouse and keyboard
+natively and the panel remains mouse-operable. Only the forced DcompOverlay=0
+separate-window mode can require controller-assisted operation of the NR
+picture (known mechanism bug; games with controller support are recommended,
+or switch back to DcompOverlay=1). (中文：默认 DcompOverlay=1 + PanelOverPicture=1
+下鼠键可原生操作神经画面；仅强制 DcompOverlay=0 独立窗口模式时，需要手柄辅助操作
+NR 画面属于机制 bug，推荐玩支持手柄的游戏或切回 DcompOverlay=1。)
 
 This is the experimental Prism 2.0 branch based on MGPU 0.6.0. Read the
 repository's Chinese README.md, INSTALL.md and RESULTS.md for the current
