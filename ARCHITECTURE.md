@@ -98,6 +98,16 @@ A、B 按 RGB 三通道保存。拟合用于描述神经编辑如何随亮度变
 
 此前版本的“新 NR 结果当帧直接显示、下帧复用旧 carry”会在两者噪声／亮度不一致时产生整屏硬切闪烁；两段式落地让新编辑先成为待落地场，下一帧再以混合方式接管，从而消除该闪烁源。
 
+### 4. 2.5.1 活动路径：屏幕边缘 Fill 与覆盖度门控
+
+2.5.1 的《剑星》验收路径为 F5-detail + F5 Spread（游戏真实 MV），日志 `engine=F5-detail`、`motion=REAL`。关键实现位于 `src/prism_reuse.cpp` 的 `WarpEdit()` 与 `main()`：
+
+- 复用帧按 `q = uv + MotionUv(uv)` 回取上一帧；`q` 越过 `[0,1]` 时不再返回 `trust=0`，而是进入同深度 F5 Fill，从画面内侧同表面邻居取回残差；
+- 完整帧和复用帧都使用历史覆盖度 `cov = ps.trust` 缩放显示 edit：`cov≈0` 两侧都只显示 base，部分覆盖等比例缩放，中心 `cov≈1` 保持 F5 Spread 异步节奏；
+- `ReuseGuardMaxDropped=0` 关闭 MotionGuard 强制接管，保持每 2／3 帧持续复用。
+
+这修复的是屏幕边缘在完整帧与复用帧之间的幅度交替；中心异步复用和游戏真实向量路径不变。Prism Carry v2／Lumenite 光流仍作为可选实验路径保留。
+
 ## 六、DLSS FG 2x／4x 与 FGPairFlow
 
 DLSSG 在副卡上运行，输入为：

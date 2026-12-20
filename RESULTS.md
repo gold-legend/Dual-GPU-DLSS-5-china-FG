@@ -1,6 +1,34 @@
 # MGPU Prism 2.5（NR杀手）实测与验收边界
 
-## 测试环境
+## 2.5.1 四周闪烁修复记录（2026-12-21）
+
+### 复现现象与定位
+
+- 现象：画面静止/中心基本正常，闪烁集中在显示器四周，按每 2／3 帧的异步复用周期出现。
+- 运行路径：日志 `engine=F5-detail`、`motion=REAL`，活动路径是 F5-detail + F5 Spread + 游戏真实 MV，而非 Prism Carry 光流路径。
+- 代码根因：复用帧 `WarpEdit()` 先做 `q = uv + MotionUv(uv)`；相机运动时屏幕边缘像素的 `q` 越出 `[0,1]`，旧代码 `if (!onScreen) return r;` 返回 `trust=0`。复用帧在边缘只剩 base，而完整帧在边缘仍显示满 NR edit，形成周期交替。
+
+### 修复
+
+1. `WarpEdit()` 不再因 `q` 越界提前返回，继续执行同深度 F5 Fill，从画面内侧同表面邻居取回残差。
+2. 完整帧与复用帧统一用 `cov = ps.trust` 缩放显示 edit：`cov≈0` 两侧都回退 base；部分覆盖时等比例缩放；中心 `cov≈1` 继续 F5 Spread。
+3. `ReuseGuardMaxDropped=0` 关闭 MotionGuard 锁存，避免 dropped 偏高时退回同步 NR。
+
+### 2.5.1《剑星》实机验收
+
+| 项目 | 记录 |
+|---|---|
+| 游戏 | 《剑星》 |
+| 渲染/神经卡 | RTX 3070 Ti + RTX 5060 Ti |
+| 输出 | 3840×2160，D3D12 |
+| 配置 | `Passes=3`、`NRCadence=3`、`NRScale1/2/3=0.74`、`PrismX1=1`、`ReuseGuardMaxDropped=0` |
+| 日志 | `engine=F5-detail`、`motion=REAL`、`guard=0.000/OFF` |
+| 实机结果 | 四周周期闪烁消失，画面干净度达到 **78%**（2.5 基线约 70%） |
+| DLL SHA-256 | `D7E34EDADBC582CDD0930C59060877B9F4FE789EC3AD2FF7CA4D698CA808C717` |
+
+该 78% 为用户实机主观验收，不是自动化指标；其余限制与未完成验收项仍适用。
+
+## 2.5 基线（白银之城）测试环境
 
 | 项目 | 记录 |
 |---|---|

@@ -12,19 +12,19 @@
 ## 二、源码与标签
 
 - 将发布源码与文档保存到仓库根目录，确保首页能直接阅读。
-- 2.5 建议使用标签 `v2.5.0`，标题为 `MGPU Prism 2.5（NR杀手）`。
+- 2.5.1 使用新标签 `v2.5.1`，标题为 `MGPU Prism 2.5.1（NR杀手 · 78%画面干净度）`；不覆盖现有 `v2.5.0`。
 - 不覆盖或改动历史标签。
 - 不把源码 ZIP 当成仓库唯一内容，也不上传构建缓存和本地运行日志。
 
 ## 三、Release 附件
 
 ```text
-MGPU-Prism-2.5-Runtime.zip
-MGPU-Prism-2.5-Source.zip
+MGPU-Prism-2.5.1-Runtime.zip
+MGPU-Prism-2.5.1-Source.zip
 SHA256SUMS.txt
 ```
 
-Release 正文使用 `RELEASE_NOTES.md`。明确保留：仅《白银之城》实机验收、GTA6／异环待验收、光流 `/4` 网格与遮挡限制、`NRCadence=1` 大波浪、PresentMon 独立对照未完成。
+Release 正文使用 `RELEASE_NOTES.md`。明确保留：《剑星》2.5.1 四周闪烁修复与 78% 画面干净度实机验收，均为单游戏单机记录、GTA6／异环待验收、光流 `/4` 网格与遮挡限制、`NRCadence=1` 大波浪、PresentMon 独立对照未完成。
 
 ## 四、发布后自检
 

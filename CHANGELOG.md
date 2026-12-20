@@ -1,5 +1,20 @@
 # 更新记录
 
+## 2.5.1 — 2026-12-21
+
+### 修改思路：屏幕四周闪烁修复
+
+- 通过《剑星》实机日志与 `WarpEdit()` 源码定位：异步复用帧的 `q = uv + MotionUv(uv)` 在屏幕边缘越出 `[0,1]` 时旧代码直接返回 `trust=0`，复用帧只剩 base；完整帧仍显示满 NR edit，导致四周在“满 NR／仅 base”之间周期交替。
+- 屏幕外的 `q` 不再提前返回，改为进入同深度 F5 Fill，从画面内侧同表面取回历史残差。
+- 完整 NR 帧与复用帧统一使用历史覆盖度 `cov = ps.trust` 缩放显示 edit：`cov≈0` 两侧显示 base，`cov` 部分有效同比例缩放，中心 `cov≈1` 保持 F5 Spread 异步节奏；不退回每 1 帧。
+- `ReuseGuardMaxDropped=0` 关闭 MotionGuard 锁存，恢复持续异步复用。
+- 更新《剑星》本地配置快照为 78% 验收配置：`Passes=3`、`NRCadence=3`、`NRScale1/2/3=0.74`、`PrismX1=1`、`ReuseGuardMaxDropped=0`。
+
+### 实测
+
+- 《剑星》4K，3070 Ti + 5060 Ti，D3D12，`engine=F5-detail`、`motion=REAL`、`guard=0.000/OFF`；四周闪烁消失，用户实机画面干净度达到 **78%**（2.5 约 70%）。
+- DLL：`D7E34EDADBC582CDD0930C59060877B9F4FE789EC3AD2FF7CA4D698CA808C717`。
+
 ## 2.5（NR杀手）— 2026-12-21
 
 ### 修改思路
