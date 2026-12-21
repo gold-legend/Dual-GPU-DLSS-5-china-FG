@@ -47,11 +47,15 @@ Depth=1
 MVec=3
 DepthInverted=1
 Passes=1
-NRScale=0.74
+NRScale=0.54
+NRScale1=0.54
+NRScale2=0.54
+NRScale3=0.64
 DcompOverlay=1
 PanelOverPicture=1
 NRCadence=3
 PrismCarry=1
+PrismRealMV=0
 PrismStability=0.30
 PrismSteady=0.50
 PrismBand=0.06
@@ -60,10 +64,18 @@ FGX=2
 FGMulti=2
 FGPairFlow=1
 FGRealMV=1
+PrismWarp=0
+PrismX1=0
+PrismSync=0
+ReuseSteady=0.0
+ReuseGuardMaxDropped=0.0
+FrameCap=0
 ```
 
 - `NRCadence=3` 是稳定默认（1 帧完整 NR + 2 帧光流复用）；**不要改成 1**，连续光流-only 帧会累积误差产生大面积波浪。
-- `PrismCarry=1` 启用 Prism Carry v2 两段式落地与 GPU1 Lumenite 光流；关闭后回退传统 F5 复用路径。
+- `PrismCarry=1` 启用 Prism Carry v2 两段式落地与 GPU1 全分辨率 Lumenite 光流；关闭后回退传统 F5 复用路径。
+- `PrismRealMV=0` 是《白银之城》必须值：该游戏有 11 个同尺寸 MVEC 候选，开启引擎 MV 复用会误选并闪烁；《剑星》可在本地尝试 `PrismRealMV=1`。
+- 当前运行配置共 122 个活动键值，逐项说明见 `PARAMETERS_AND_ALGORITHMS.md`；`configs/silver-palace.ini` 与运行中的 `mgpu.ini` 逐字节一致。
 - `FrameGen=4` 需要 `mgpu\nvngx_dlssg.dll`。没有该模块或想先排障时设 `FrameGen=0` 并重启。
 - 如需直接应用对应游戏配置，把 `configs/` 下目标文件复制为 exe 旁 `mgpu.ini`：
   - `configs/silver-palace.ini`：《白银之城》2.5 验收快照
@@ -91,7 +103,7 @@ OverlayKey=F8
 ## 五、画面与性能设置
 
 - **NR 节奏**：推荐 `NRCadence=3`；`NRCadence=2` 可作对照；不要用 1。
-- **Prism Carry**：`PrismCarry=1`；`PrismStability` 控制 carry 扩散，`PrismSteady`／`PrismBand` 控制完整帧窄带，默认 0.30／0.50／0.06。
+- **Prism Carry**：`PrismCarry=1`；`PrismStability=0.30`（cadence 3 下每帧 spread_alpha=0.331），`PrismSteady=0.50`、`PrismBand=0.06` 控制完整帧窄带；`PrismRealMV=0` 强制走 GPU1 光流。
 - **遍数**：每增加一遍都会增加真实神经求值成本；`Passes=1` 为发布快照，三遍可手工配置但需自行验证。
 - **网络模型**：Light-FP8 通常更快，Full-FP8 更耗费副卡；可用模型取决于用户自备的 DLSS NR 版本。
 - **每遍网络分辨率**：降低比例可减少求值成本；当前向上调节存在已知失效问题，不要把滑块数字单独当成实际工作尺寸。
@@ -130,7 +142,7 @@ OverlayKey=F8
 
 ### 高转动边缘拖影／细节不足
 
-这是当前光流 `/4` 网格和屏幕空间估计的边界：遮挡背后与屏幕外新露出区域无法恢复。`NRCadence=3` 已把误差限制在 1–2 个复用帧内；继续调低 cadence 或强行增加光流覆盖会引入大波浪，不建议。
+这是当前全分辨率屏幕空间光流的边界：遮挡背后与屏幕外新露出区域无法恢复，只能靠同深度填充与 1–2 帧后的新 NR 锚点修正。`NRCadence=3` 已把误差限制在 1–2 个复用帧内；继续调低 cadence 或强行增加光流覆盖会引入大波浪，不建议。
 
 ## 七、日志观察点
 
