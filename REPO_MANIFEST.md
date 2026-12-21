@@ -8,13 +8,14 @@
 - `INSTALL.md`：中文安装、配置、快捷键和排障。
 - `BUILD.md`：依赖布局、构建命令和复现边界。
 - `THIRD_PARTY.md`：第三方归属、许可路径和不分发项（含 LumeniteFX AGNYA 与 DLSSNR-AMD）。
+- `PARAMETERS_AND_ALGORITHMS.md`：当前运行版本的算法说明、常量、回退记录与完整 122 项活动参数清单。
 - `RELEASE_NOTES.md`：GitHub Release 正文。
 - `MANUAL_PUBLISH.md`：发布与发布后核验步骤。
 - `CHANGELOG.md`：2.5 与历史版本更新范围。
 
 ## 源码与资源
 
-- `src`：2.5 插件完整源码，包括 `prism_reuse.cpp`（Lumenite 光流 + Prism Carry v2）、`prism_bidi.cpp`、`fg_xess.cpp` 及保留的诊断路径；`src/xess_sdk` 为 XeSS-FG 接口头文件（Intel XeSS 许可）。
+- `src`：2.5 插件完整源码，包括 `prism_reuse.cpp`（全分辨率 Lumenite 光流 + Prism Carry v2 + 可选 PrismRealMV 分支）、`prism_bidi.cpp`、`fg_xess.cpp` 及保留的诊断路径；`src/xess_sdk` 为 XeSS-FG 接口头文件（Intel XeSS 许可）。
 - `ext/reshade`：ReShade 公开 add-on 头文件及许可。
 - `third_party/minhook`：MinHook 源码与许可。
 - `third_party/mgpu_native_input/include`：本分支 native-input ABI 头文件。
@@ -42,7 +43,7 @@
 
 ## 运行包内容
 
-运行包提供 `nvngx.dll_mgpu_bridge.addon64`、默认 `mgpu.ini`、`gpu1.ini`、`ReShade2.ini`、`panel_simple.txt`、深度 tap、中文 `README.txt`、游戏本地配置示例和许可。用户自行添加 NVIDIA 模块。完整文件级哈希在打包后生成。
+运行包提供 `nvngx.dll_mgpu_bridge.addon64`、默认 `mgpu.ini`（与 `configs/silver-palace.ini` 同 122 项活动键值）、`gpu1.ini`、`ReShade2.ini`、`panel_simple.txt`、深度 tap、中英文说明、`PARAMETERS_AND_ALGORITHMS.md`、游戏本地配置示例和许可。用户自行添加 NVIDIA 模块。完整文件级哈希在打包后生成。
 
 ## 发布附件
 
