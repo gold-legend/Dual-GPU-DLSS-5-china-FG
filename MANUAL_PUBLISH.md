@@ -24,7 +24,7 @@ MGPU-Prism-2.5-Source.zip
 SHA256SUMS.txt
 ```
 
-Release 正文使用 `RELEASE_NOTES.md`。明确保留：仅《白银之城》实机验收、GTA6／异环待验收、光流 `/4` 网格与遮挡限制、`NRCadence=1` 大波浪、PresentMon 独立对照未完成。
+Release 正文使用 `RELEASE_NOTES.md`。替换现有 `v2.5.0` Release 的附件与正文时必须保留 Release 标题、标签与附件文件名（`MGPU-Prism-2.5-Runtime.zip`、`MGPU-Prism-2.5-Source.zip`、`SHA256SUMS.txt`），不要改名。明确保留：仅《白银之城》实机验收、GTA6／异环待验收、全分辨率屏幕空间光流的遮挡限制、《白银之城》`PrismRealMV=0`、`NRCadence=1` 大波浪、PresentMon 独立对照未完成。
 
 ## 四、发布后自检
 
