@@ -15,11 +15,12 @@ namespace {
 std::atomic<bool> g_active{false};
 ID3D12Device *g_dev=nullptr; ID3D12RootSignature *g_rs=nullptr; ID3D12PipelineState *g_pso=nullptr;
 ID3D12PipelineState *g_pso_prism=nullptr;
-bool g_prism=false, g_landed_valid=false;
+bool g_prism=false, g_p_real_mv=false, g_landed_valid=false;
 float g_p_stability=0.30f, g_p_steady=0.50f, g_p_band=0.06f;
 ID3D12DescriptorHeap *g_heap=nullptr; ID3D12Resource *g_out=nullptr;
 ID3D12Resource *g_edit[2]={}; ID3D12Resource *g_guide[2]={}; ID3D12Resource *g_shown[2]={};
 ID3D12Resource *g_warpL[2]={};
+ID3D12Resource *g_luma[2]={};
 // Lumenite-style optical flow ladder: 0=/128 1=/64 2=/32 3=/16 4=/8, final /4 output.
 constexpr int kFL=5;
 constexpr unsigned kFlGroups=48;
@@ -35,7 +36,7 @@ ID3D12PipelineState *g_pso_fl_med=nullptr; ID3D12PipelineState *g_pso_fl_conf=nu
 ID3D12Resource *g_drop=nullptr; ID3D12Resource *g_drop_rb=nullptr;
 ID3D12DescriptorHeap *g_fl_heap=nullptr;
 ID3D12Resource *g_mv_acc[2]={}; ID3D12Resource *g_mv_out=nullptr;
-bool g_srv_edit[2]={}, g_srv_guide[2]={}, g_srv_shown[2]={}, g_srv_warpL[2]={}, g_out_srv=false;
+bool g_srv_edit[2]={}, g_srv_guide[2]={}, g_srv_shown[2]={}, g_srv_warpL[2]={}, g_srv_luma[2]={}, g_out_srv=false;
 bool g_landed_pending=false; unsigned g_lcur=0;
 bool g_mv_acc_srv[2]={}, g_mv_out_srv=false;
 UINT g_inc=0; unsigned g_w=0,g_h=0; DXGI_FORMAT g_fmt=DXGI_FORMAT_UNKNOWN;
@@ -47,7 +48,7 @@ unsigned long long g_guard_reads=0;
 unsigned g_cur=0; bool g_valid=false; unsigned g_since_capture=0; unsigned g_last_kind=0; unsigned g_cadence=3u;
 unsigned long long g_captures=0,g_composes=0,g_mv_ops=0,g_mv_composes=0;
 float g_depth_tol=0.051f, g_colour_tol=0.25f, g_steady=0.0f;
-constexpr UINT kSrv=9, kUav=6, kSlots=kSrv+kUav;
+constexpr UINT kSrv=11, kUav=8, kSlots=kSrv+kUav;
 
 struct consts_t {
     unsigned w,h,mw,mh;
@@ -412,11 +413,13 @@ Texture2D<float4> gWarp : register(t5);    // last frame's in-flight warp (xy of
 Texture2D<float4> gWarpL : register(t6);   // last frame's warp to the landed launch frame
 Texture2D<float4> gNeural : register(t7);  // launch only
 Texture2D<float> gFlowConf : register(t8); // /8 flow confidence, 0..1
+Texture2D<float> gPrevLuma : register(t9); // previous frame base log2 luma for colour validation
 RWTexture2D<float4> gOut : register(u0);
 RWTexture2D<float4> gOutCarry : register(u1);
 RWTexture2D<float4> gOutWarp : register(u2);
 RWTexture2D<float4> gOutWarpL : register(u3);
 RWTexture2D<float4> gOutLanded : register(u4);
+RWTexture2D<float> gOutLuma : register(u6);
 
 float3 Dec(float3 c)
 {
@@ -429,6 +432,7 @@ float3 Enc(float3 c)
   return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float LogLuma(float3 c) { return log2(max(Luma(c), 1e-4)); }
 float LinDepth(float d)
 {
   return gDepthInv != 0 ? 1.0 / max(d, 1e-7) : 1.0 / max(1.0 - d, 1e-7);
@@ -488,6 +492,19 @@ float FlowConfAt(int2 p)
   return lerp(lerp(c00, c10, a.x), lerp(c01, c11, a.x), a.y);
 }
 float StoredDepth(float a) { return a >= 0.0 ? a : -1.0 - a; }
+float Outside(float v, float lo, float hi) { return max(max(lo - v, v - hi), 0.0); }
+// Fresh launch edit at a neighbour, used for despeckle.
+float3 FreshEditAt(int2 q, out bool okOut)
+{
+  const float3 b = Dec(max(gBase.Load(int3(q, 0)).rgb, 0.0));
+  const float3 nn = Dec(max(gNeural.Load(int3(q, 0)).rgb, 0.0));
+  const float by = Luma(b), ny = Luma(nn);
+  const float ok = (by > 8.0 / 512.0 && ny < 0.05 * by) ? 0.0 : 1.0;
+  float3 e = clamp(log2(max(nn, 1.0 / 512.0) / max(b, 1.0 / 512.0)), -3.0, 3.0);
+  if (ok < 0.5) e = float3(0.0, 0.0, 0.0);
+  okOut = ok >= 0.5;
+  return e;
+}
 
 // Landed edit reached through a warp: 4 bilinear taps, each admitted where the
 // launch depth at the tap matches the surface's launch depth.
@@ -518,6 +535,33 @@ bool SampleLanded(int2 p, float4 w, float3 curBase, out float3 n)
   return true;
 }
 
+// Low-frequency part of the landed edit: same-surface 3x3 blur sampled at the
+// current screen position. High-frequency detail is n - low; only the low band
+// is carried through fills. Kept in screen coordinates because warping all
+// neighbours with a slightly wrong ground flow dragged dark low-band patches
+// across the floor as dirty shadows.
+float3 LowLandedEdit(int2 p, float3 centerN)
+{
+  const int2 last = int2(gW, gH) - int2(1, 1);
+  static const int2 kOff[8] = {
+    int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+    int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+  };
+  const float4 c = gLanded.Load(int3(p, 0));
+  const float refD = (c.a >= 0.0) ? c.a : 1.0;
+  const float tol = 2.0 * gDepthTol * max(abs(refD), 1e-4);
+  float3 sum = centerN;
+  float wsum = 1.0;
+  [unroll] for (int k = 0; k < 8; ++k)
+  {
+    const int2 q = clamp(p + kOff[k] * 2, int2(0, 0), last);
+    const float4 le = gLanded.Load(int3(q, 0));
+    const bool same = le.a >= 0.0 && (gDepthValid == 0u || abs(le.a - refD) <= tol);
+    if (same) { sum += le.rgb; wsum += 1.0; }
+  }
+  return sum / wsum;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -530,25 +574,41 @@ void main(uint3 id : SV_DispatchThreadID)
   const float2 mvUv = MotionUv(uv);
   const float2 mvPx = mvUv * float2(gW, gH);
   const float tol = gDepthTol * max(abs(curD), 1e-4);
+  const float curLogL = LogLuma(base);
+  float curLumLo = curLogL, curLumHi = curLogL;
+  [unroll] for (int yy = -1; yy <= 1; ++yy)
+  {
+    [unroll] for (int xx = -1; xx <= 1; ++xx)
+    {
+      if (xx == 0 && yy == 0) continue;
+      const int2 q = ClampPx(p + int2(xx, yy));
+      const float l = LogLuma(Dec(max(gBase.Load(int3(q, 0)).rgb, 0.0)));
+      curLumLo = min(curLumLo, l);
+      curLumHi = max(curLumHi, l);
+    }
+  }
   // Optical-flow reliability drives how much fresh detail is admitted per frame.
   // High confidence: F5 Spread (uniform per-frame alpha across the whole cadence).
   // Low confidence/occlusion: admit more of the fresh edit, never trail the failed warp.
   const float flowConf = FlowConfAt(p);
   const float flowTrust = smoothstep(0.05, 0.45, flowConf);
   const float alpha = lerp(saturate(gBlend + 0.30), saturate(gBlend), flowTrust);
+  float colorTrust = 1.0;
 
   float3 e = float3(0.0, 0.0, 0.0);
   float4 warp = float4(0.0, 0.0, curD, 0.0);
   float4 warpL = float4(0.0, 0.0, curD, 0.0);
   bool reached = false;
 
+  )SHADER"
+R"SHADER(
   // Follow last frame's carried edit and both warps.
   if (gHistory != 0u)
   {
     const float2 pos = float2(p) + mvPx;
     const int2 b = int2(floor(pos));
     const float2 f = pos - float2(b);
-    float wsum = 0.0, qsum = 0.0, lsum = 0.0;
+    float wsum = 0.0, qsum = 0.0, lsum = 0.0, wraw = 0.0, wcol = 0.0;
     float3 q = float3(0.0, 0.0, 0.0), ql = float3(0.0, 0.0, 0.0);
     [unroll] for (int j = 0; j <= 1; ++j)
     {
@@ -558,7 +618,19 @@ void main(uint3 id : SV_DispatchThreadID)
         const float wb = (i ? f.x : 1.0 - f.x) * (j ? f.y : 1.0 - f.y);
         const float4 hv = gCarry.Load(int3(t, 0));
         const bool good = hv.a >= 0.0 && (gDepthValid == 0u || abs(StoredDepth(hv.a) - curD) <= tol);
-        const float wt = wb * (good ? 1.0 : 0.0);
+        const float rawW = wb * (good ? 1.0 : 0.0);
+        // Fingerprint colour check: previous frame's log luma must fall in (or
+        // near) this pixel's current 3x3 log-luma range. Full trust inside
+        // 0.25 stop, falling to zero at 0.5 stop outside the range.
+        float wc = 1.0;
+        if (rawW > 0.0)
+        {
+          const float prevL = gPrevLuma.Load(int3(t, 0));
+          const float outL = Outside(prevL, curLumLo, curLumHi);
+          wc = saturate((0.5 - outL) / 0.25);
+        }
+        const float wt = rawW * wc;
+        wraw += rawW; wcol += wt;
         e += hv.rgb * wt; wsum += wt;
         const float4 wp = gWarp.Load(int3(t, 0));
         const float wq = wt * saturate(wp.w);
@@ -569,6 +641,7 @@ void main(uint3 id : SV_DispatchThreadID)
       }
     }
     const bool inside = all(pos >= -0.5) && all(pos <= float2(last) + 0.5);
+    colorTrust = wraw > 1e-4 ? saturate(wcol / wraw) : 0.0;
     reached = inside && wsum > 1e-3 && flowTrust > 0.01;
     e = reached ? e / wsum : float3(0.0, 0.0, 0.0);
     warp = (inside && qsum > 1e-3) ? float4(q.xy / qsum - float2(p), q.z / qsum, 1.0)
@@ -622,8 +695,23 @@ void main(uint3 id : SV_DispatchThreadID)
   }
   if (gMode != 0u && haveLanded)
   {
-    if (reached) e = lerp(e, n, alpha);
-    else { e = n; reached = true; }
+    // Band split: carry the broad lighting/tone band unconditionally, but gate
+    // the synthesised detail band by flow confidence. With full confidence this
+    // is exactly lerp(e, n, alpha); when confidence drops the pixel falls back
+    // to the same-surface low band instead of trailing detail.
+    const float3 low = LowLandedEdit(p, n);
+    const float3 highN = n - low;
+    const float highConf = saturate(flowTrust * colorTrust);
+    if (reached)
+    {
+      const float3 highE = e - low;
+      e = low + lerp(highE, highN, alpha) * highConf;
+    }
+    else
+    {
+      e = low + highN * (alpha * highConf);
+      reached = true;
+    }
   }
 
   // On a launch frame the in-flight warp starts here.
@@ -674,6 +762,36 @@ void main(uint3 id : SV_DispatchThreadID)
     const float ok = (by > 8.0 / 512.0 && ny < 0.05 * by) ? 0.0 : 1.0;
     float3 ne = clamp(log2(max(neural, 1.0 / 512.0) / max(base, 1.0 / 512.0)), -3.0, 3.0);
     if (ok < 0.5) ne = float3(0.0, 0.0, 0.0);
+
+    // Despeckle: bound this fresh edit's luma to its eight neighbours (+0.1 stop).
+    float3 nlo = float3(1e9, 1e9, 1e9), nhi = float3(-1e9, -1e9, -1e9);
+    float lmin = 1e9, lmax = -1e9;
+    int nvalid = 0;
+    [unroll] for (int yy = -1; yy <= 1; ++yy)
+    {
+      [unroll] for (int xx = -1; xx <= 1; ++xx)
+      {
+        if (xx == 0 && yy == 0) continue;
+        bool okq = false;
+        const float3 qe = FreshEditAt(ClampPx(p + int2(xx, yy)), okq);
+        if (okq)
+        {
+          nlo = min(nlo, qe); nhi = max(nhi, qe);
+          const float ql = dot(qe, float3(0.2126, 0.7152, 0.0722));
+          lmin = min(lmin, ql); lmax = max(lmax, ql);
+          ++nvalid;
+        }
+      }
+    }
+    if (nvalid > 0)
+    {
+      const float l = dot(ne, float3(0.2126, 0.7152, 0.0722));
+      const float lc = clamp(l, lmin - 0.1, lmax + 0.1);
+      ne += (lc - l);
+      // Variance clipping: clamp the carried history to the current
+      // neighbourhood's edit range before admitting the fresh answer.
+      if (reached) e = clamp(e, nlo - 0.1, nhi + 0.1);
+    }
     if (gHistory != 0u && gSteadyW > 0.0)
     {
       const float2 pos = float2(p) + mvPx;
@@ -696,14 +814,18 @@ void main(uint3 id : SV_DispatchThreadID)
       if (inside && ws >= 0.5)
       {
         const float band = gSteadyBand + 0.15 * abs(Luma(ne));
-        ne += clamp(h / max(ws, 1e-4) - ne, -band, band) * (gSteadyW * flowTrust * ws);
+        ne += clamp(h / max(ws, 1e-4) - ne, -band, band) * (gSteadyW * flowTrust * colorTrust * ws);
       }
     }
     gOutLanded[p] = float4(ne, curD);
     // F5 Spread on the full-NR frame: show only this frame's share of the
     // fresh edit, then let landing/carry frames add the same share each.
-    const float launchAlpha = (gHistory == 0u) ? 1.0 : alpha;
-    e = reached ? lerp(e, ne, launchAlpha) : ne;
+    // History is admitted only where flow AND colour agree. Without this gate a
+    // wrong match keeps 67% of the old high-frequency edit alive across the
+    // anchor frame, which shows up as a grainy ghost trail on moving edges.
+    const float launchTrust = saturate(flowTrust * colorTrust);
+    const float launchFresh = (gHistory == 0u) ? 1.0 : lerp(1.0, alpha, launchTrust);
+    e = reached ? lerp(e, ne, launchFresh) : ne;
     reached = true;
   }
 
@@ -718,6 +840,7 @@ void main(uint3 id : SV_DispatchThreadID)
   gOutWarpL[p] = warpL;
   const float3 outLin = max(base * exp2(clamp(e, -3.0, 3.0)), 0.0);
   gOut[p] = float4(Enc(outLin), 1.0);
+  gOutLuma[p] = curLogL;
 })SHADER";
 
 // Optical flow for the Prism reuse path (LumeniteFX Flow port, GPU1 compute):
@@ -834,13 +957,37 @@ void main(uint3 id : SV_DispatchThreadID)
   int2 seed = (cZero < cPrev) ? int2(0, 0) : seedPx;
   float minCost = min(cZero, cPrev);
   int2 best = (cZero < cPrev) ? int2(0, 0) : seedPx;
+  // Wide coarse search: multi-scale refinement around the seed reaches +-15
+  // coarse cells (+-1920 px at /128), versus +-3 cells (+-384 px) before.
+  // Fast camera motion now lands inside the coarse candidate instead of
+  // saturating the local search and dragging the carried edit behind it.
+  static const int2 kDirs[8] = { int2(-1,-1), int2(0,-1), int2(1,-1), int2(-1,0), int2(1,0), int2(-1,1), int2(0,1), int2(1,1) };
+  for (int step = 8; step >= 1; step >>= 1)
+  {
+    int2 base = best;
+    float stageCost = minCost;
+    int2 stageBest = best;
+    [unroll] for (int k = 0; k < 8; ++k)
+    {
+      int2 d = base + kDirs[k] * step;
+      int2 q = ip + d;
+      if (q.x < 0 || q.y < 0 || q.x >= (int)gMW || q.y >= (int)gMH) continue;
+      float2 fprev = (float2(ip + d) + 0.5) * cell;
+      float cost = Zmsad(gCurLuma, gPrevLuma, ip, ip + d, dims, dims) * (1.0 + 3.0 * (1.0 - DepthW(int2(fcur), int2(fprev))));
+      if (cost < stageCost) { stageCost = cost; stageBest = d; }
+    }
+    best = stageBest; minCost = stageCost;
+  }
   int R = (int)gMvX; R = clamp(R, 1, 5);
+  const int2 localBase = best;
   for (int y = -R; y <= R; ++y)
   {
     for (int x = -R; x <= R; ++x)
     {
       if (x == 0 && y == 0) continue;
-      int2 d = seed + int2(x, y);
+      int2 d = localBase + int2(x, y);
+      int2 q = ip + d;
+      if (q.x < 0 || q.y < 0 || q.x >= (int)gMW || q.y >= (int)gMH) continue;
       float2 fprev = (float2(ip + d) + 0.5) * cell;
       float cost = Zmsad(gCurLuma, gPrevLuma, ip, ip + d, dims, dims) * (1.0 + 3.0 * (1.0 - DepthW(int2(fcur), int2(fprev))));
       if (cost < minCost) { minCost = cost; best = d; }
@@ -1103,6 +1250,18 @@ Texture2D<float> gPrevLuma : register(t1);
 Texture2D<float2> gFlow : register(t2);
 Texture2D<float> gPrevConf : register(t3);
 RWTexture2D<float> gOut : register(u0);
+float BilPrev(float2 uv, int2 d)
+{
+  float2 fp = uv * float2(d) - 0.5;
+  int2 i0 = int2(floor(fp));
+  float2 f = saturate(fp - float2(i0));
+  int2 last = d - int2(1, 1);
+  float a = gPrevLuma.Load(int3(clamp(i0, int2(0, 0), last), 0)).r;
+  float b = gPrevLuma.Load(int3(clamp(i0 + int2(1, 0), int2(0, 0), last), 0)).r;
+  float c = gPrevLuma.Load(int3(clamp(i0 + int2(0, 1), int2(0, 0), last), 0)).r;
+  float e = gPrevLuma.Load(int3(clamp(i0 + int2(1, 1), int2(0, 0), last), 0)).r;
+  return lerp(lerp(a, b, f.x), lerp(c, e, f.x), f.y);
+}
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -1117,13 +1276,18 @@ void main(uint3 id : SV_DispatchThreadID)
   if (prevUV.x < 0.0 || prevUV.y < 0.0 || prevUV.x > 1.0 || prevUV.y > 1.0) { gOut[ip] = 0.0; return; }
   int2 pip = clamp(int2(floor(prevUV * float2(dims))), int2(0, 0), last);
   static const int2 offs[5] = { int2(0,1), int2(-1,0), int2(0,0), int2(1,0), int2(0,-1) };
-  float sumX = 0.0, sumX2 = 0.0, sumY = 0.0, sumY2 = 0.0;
+  float sumX = 0.0, sumX2 = 0.0, sumY = 0.0, sumY2 = 0.0, patchErr = 0.0;
+  // Patch comparison aligned to the sub-pixel flow endpoint. The old path
+  // compared the current 5-tap mean against a single bilinear previous sample
+  // and a floor-aligned variance, which admitted wrong matches on fast edges.
   [unroll] for (int i = 0; i < 5; ++i)
   {
     float vc = gCurLuma.Load(int3(clamp(ip + offs[i], int2(0, 0), last), 0)).r;
-    float vp = gPrevLuma.Load(int3(clamp(pip + offs[i], int2(0, 0), last), 0)).r;
+    float2 puv = prevUV + float2(offs[i]) / float2(dims);
+    float vp = BilPrev(puv, dims);
     sumX += vc; sumX2 += vc * vc;
     sumY += vp; sumY2 += vp * vp;
+    patchErr += abs(vc - vp);
   }
   float varC = max(0.0, sumX2 / 5.0 - (sumX / 5.0) * (sumX / 5.0));
   float varP = max(0.0, sumY2 / 5.0 - (sumY / 5.0) * (sumY / 5.0));
@@ -1138,20 +1302,17 @@ void main(uint3 id : SV_DispatchThreadID)
   float spatialThreshold = magPx * 0.5 + 1.0;
   float spatialConf = saturate(1.0 - spatialDiff / (spatialThreshold + 1e-5));
   float lengthConf = (magPx <= 1.0) ? 1.0 : 1.0 / (magPx * 0.05 + 1.0);
-  // Photometric confidence: the predicted previous luma must actually match.
-  // Pattern variance alone admits wrong matches on motion boundaries/occlusion.
-  float2 fp = prevUV * float2(dims) - 0.5;
-  int2 fb = int2(floor(fp));
-  float2 fw = saturate(fp - float2(fb));
-  float p00 = gPrevLuma.Load(int3(clamp(fb, int2(0, 0), last), 0)).r;
-  float p10 = gPrevLuma.Load(int3(clamp(fb + int2(1, 0), int2(0, 0), last), 0)).r;
-  float p01 = gPrevLuma.Load(int3(clamp(fb + int2(0, 1), int2(0, 0), last), 0)).r;
-  float p11 = gPrevLuma.Load(int3(clamp(fb + int2(1, 1), int2(0, 0), last), 0)).r;
-  float prevAt = lerp(lerp(p00, p10, fw.x), lerp(p01, p11, fw.x), fw.y);
-  float photoConf = saturate(1.0 - abs(sumX / 5.0 - prevAt) * 2.5);
-  float currentConf = spatialConf * lengthConf * patternConf * photoConf;
+  // Robust residual rejection: the 5-tap patch SAD must be small relative to
+  // its local contrast, otherwise this flow is an occlusion/wrong match.
+  float sad = patchErr / 5.0;
+  float contrast = max(sqrt(varC), sqrt(varP));
+  float residConf = saturate(1.0 - sad / (0.75 * contrast + 0.02));
+  float currentConf = spatialConf * lengthConf * patternConf * residConf;
   float historyConf = gPrevConf.Load(int3(pip, 0)).r;
-  float alpha = (currentConf < historyConf - 0.05) ? 0.5 : 0.1;
+  // Fast-drop / slow-rise confidence filter: a bad match loses trust on the
+  // frame it appears (alpha 1.0) instead of decaying at 0.5 per frame; trust
+  // recovers slowly (0.1) once the match is good again.
+  float alpha = (currentConf < historyConf) ? 1.0 : 0.1;
   gOut[ip] = lerp(historyConf, currentConf, alpha);
 })SHADER";
 
@@ -1525,7 +1686,7 @@ bool ensure_motion_buffers(ID3D12Resource *motion){
 void release_all(){
     g_active.store(false);
     rel(g_out); rel(g_edit[0]); rel(g_edit[1]); rel(g_guide[0]); rel(g_guide[1]);
-    rel(g_shown[0]); rel(g_shown[1]); rel(g_warpL[0]); rel(g_warpL[1]);
+    rel(g_shown[0]); rel(g_shown[1]); rel(g_warpL[0]); rel(g_warpL[1]); rel(g_luma[0]); rel(g_luma[1]);
     for(int i=0;i<2;++i) for(int j=0;j<kFL;++j){ rel(g_fl_luma[i][j]); g_fl_luma[i][j]=nullptr; g_st_luma[i][j]=0; }
     for(int j=0;j<kFL;++j){ rel(g_fl_raw[j]); rel(g_fl_filt[j]); g_fl_raw[j]=g_fl_filt[j]=nullptr; g_st_raw[j]=g_st_filt[j]=0; }
     rel(g_fl_atmp); rel(g_fl_fin8); g_fl_atmp=g_fl_fin8=nullptr; g_st_atmp=g_st_fin8=0;
@@ -1533,11 +1694,11 @@ void release_all(){
     rel(g_drop); rel(g_drop_rb); rel(g_heap); rel(g_fl_heap); rel(g_pso); rel(g_pso_prism);
     rel(g_pso_fl_luma); rel(g_pso_fl_coarse); rel(g_pso_fl_up); rel(g_pso_fl_med); rel(g_pso_fl_conf); rel(g_pso_fl_atr); rel(g_pso_fl_fin); rel(g_rs);
     release_motion();
-    g_out=nullptr; g_edit[0]=g_edit[1]=g_guide[0]=g_guide[1]=g_shown[0]=g_shown[1]=g_warpL[0]=g_warpL[1]=g_drop=g_drop_rb=nullptr;
+    g_out=nullptr; g_edit[0]=g_edit[1]=g_guide[0]=g_guide[1]=g_shown[0]=g_shown[1]=g_warpL[0]=g_warpL[1]=g_luma[0]=g_luma[1]=g_drop=g_drop_rb=nullptr;
     g_flow_out[0]=g_flow_out[1]=g_flow_conf[0]=g_flow_conf[1]=nullptr;
     g_heap=nullptr; g_fl_heap=nullptr; g_pso=nullptr; g_pso_prism=nullptr;
     g_pso_fl_luma=g_pso_fl_coarse=g_pso_fl_up=g_pso_fl_med=g_pso_fl_conf=g_pso_fl_atr=g_pso_fl_fin=nullptr; g_rs=nullptr; g_dev=nullptr;
-    g_srv_edit[0]=g_srv_edit[1]=g_srv_guide[0]=g_srv_guide[1]=g_srv_shown[0]=g_srv_shown[1]=g_srv_warpL[0]=g_srv_warpL[1]=false; g_out_srv=false;
+    g_srv_edit[0]=g_srv_edit[1]=g_srv_guide[0]=g_srv_guide[1]=g_srv_shown[0]=g_srv_shown[1]=g_srv_warpL[0]=g_srv_warpL[1]=g_srv_luma[0]=g_srv_luma[1]=false; g_out_srv=false;
     g_st_conf[0]=g_st_conf[1]=g_st_out[0]=g_st_out[1]=0;
     for(int j=0;j<kFL;++j){ g_fl_lw[j]=g_fl_lh[j]=0; }
     g_ow=g_oh=0; g_fl_cur_luma=g_fl_cur_out=0; g_fl_have_prev=false;
@@ -1627,7 +1788,8 @@ bool build_objects(){
     if(g_prism){
         for(unsigned i=0;i<2;++i){
             hr=make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_warpL[i]);
-            if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES warpL%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
+            if(SUCCEEDED(hr)) hr=make_tex(g_w,g_h,DXGI_FORMAT_R32_FLOAT,&g_luma[i]);
+            if(FAILED(hr)){ char l[160]; snprintf(l,sizeof l,"[MGPU][NRREUSE] RES warpL/luma%u failed 0x%08X.",i,(unsigned)hr); mgpu::diag::error(l); return false; }
         }
     }
     const unsigned fw=(unsigned)std::max(16,(int)(g_w/8u)), fh=(unsigned)std::max(16,(int)(g_h/8u));
@@ -1704,8 +1866,9 @@ void configure_guard(float max_dropped){
     g_guard_max=std::clamp(max_dropped,0.0f,1.0f);
     if(g_guard_max<=0.0f){ g_hold=false; g_guard_calm=0.0; }
 }
-void configure_prism(bool enabled,float stability,float steady,float steady_band){
+void configure_prism(bool enabled,float stability,float steady,float steady_band,bool prefer_real_mv){
     g_prism=enabled;
+    g_p_real_mv=prefer_real_mv;
     g_p_stability=std::clamp(stability,0.0f,0.95f);
     g_p_steady=std::clamp(steady,0.0f,1.0f);
     g_p_band=std::clamp(steady_band,0.005f,1.0f);
@@ -1723,7 +1886,7 @@ bool arm(ID3D12Device *dev,unsigned width,unsigned height,DXGI_FORMAT fmt){
     g_active.store(true,std::memory_order_release);
     char line[640]; snprintf(line,sizeof line,
         "[MGPU][NRREUSE] ARMED %ux%u fmt=%d: engine=%s cadence=%u depth_tol=%.3f steady=%.2f guard=%.3f; %s.",
-        g_w,g_h,(int)g_fmt,g_prism?"PRISM-CARRY(log2 edit + landed + warp + fill + F5 spread + flow-conf)":"F5-detail",
+        g_w,g_h,(int)g_fmt,g_prism?"PRISM-CARRY(log2 edit + landed + warp + fill + F5 spread + flow-conf + band-split + colour-conf + despeckle + variance-clip)":"F5-detail",
         g_cadence,(double)g_depth_tol,(double)(g_prism?g_p_steady:g_steady),(double)g_guard_max,
         g_prism?"uniform spread across cadence (F5 Spread), flow-confidence gated" : "uniform spread across cadence (F5 Spread)");
     mgpu::diag::info(line);
@@ -1742,16 +1905,17 @@ static ID3D12Resource *capture_prism(ID3D12GraphicsCommandList *cl,ID3D12Resourc
     if(bd.Width!=g_w||bd.Height!=g_h||nd.Width!=g_w||nd.Height!=g_h){ invalidate(); return nullptr; }
     const unsigned prev=g_cur,next=1u-g_cur,p=0u;
     const unsigned lold=g_lcur,lnew=1u-g_lcur;
-    ID3D12Resource *flow=flow_update(cl,base,depth,depth_inverted);
-    const bool use_flow=flow!=nullptr;
-    ID3D12Resource *mvres=use_flow?flow:motion;
-    const float fmx=use_flow?1.0f:msx, fmy=use_flow?1.0f:msy;
+    const bool use_real=g_p_real_mv && motion!=nullptr;
+    ID3D12Resource *flow=use_real?nullptr:flow_update(cl,base,depth,depth_inverted);
+    const bool use_flow=!use_real && flow!=nullptr;
+    ID3D12Resource *mvres=use_real?motion:(use_flow?flow:motion);
+    const float fmx=use_real?msx:(use_flow?1.0f:msx), fmy=use_real?msy:(use_flow?1.0f:msy);
     const bool hist_ok=g_valid && mvres!=nullptr;
     if(hist_ok){ ensure_srv(cl,g_shown[prev],g_srv_shown[prev]); ensure_srv(cl,g_guide[prev],g_srv_guide[prev]);
-                 ensure_srv(cl,g_warpL[prev],g_srv_warpL[prev]); }
+                 ensure_srv(cl,g_warpL[prev],g_srv_warpL[prev]); ensure_srv(cl,g_luma[prev],g_srv_luma[prev]); }
     if(g_landed_valid) ensure_srv(cl,g_edit[lold],g_srv_edit[lold]);
     ensure_uav(cl,g_shown[next],g_srv_shown[next]); ensure_uav(cl,g_guide[next],g_srv_guide[next]);
-    ensure_uav(cl,g_warpL[next],g_srv_warpL[next]);
+    ensure_uav(cl,g_warpL[next],g_srv_warpL[next]); ensure_uav(cl,g_luma[next],g_srv_luma[next]);
     ensure_uav(cl,g_edit[lnew],g_srv_edit[lnew]); ensure_uav(cl,g_out,g_out_srv);
     barrier(cl,neural,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
@@ -1759,18 +1923,20 @@ static ID3D12Resource *capture_prism(ID3D12GraphicsCommandList *cl,ID3D12Resourc
     srv(p,0,base,g_fmt);
     srv(p,1,hist_ok?g_shown[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
     srv(p,2,g_landed_valid?g_edit[lold]:base,g_landed_valid?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
-    srv(p,3,mvres?mvres:base,mvres?(use_flow?DXGI_FORMAT_R32G32_FLOAT:(DXGI_FORMAT)motion->GetDesc().Format):g_fmt);
+    srv(p,3,mvres?mvres:base,mvres?(use_flow?DXGI_FORMAT_R32G32_FLOAT:(DXGI_FORMAT)mvres->GetDesc().Format):g_fmt);
     srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
     srv(p,5,hist_ok?g_guide[prev]:base,hist_ok?DXGI_FORMAT_R32G32B32A32_FLOAT:g_fmt);
     srv(p,6,hist_ok?g_warpL[prev]:base,hist_ok?DXGI_FORMAT_R16G16B16A16_FLOAT:g_fmt);
     srv(p,7,neural,g_fmt);
     ID3D12Resource *confres=use_flow?g_flow_conf[g_fl_cur_out]:nullptr;
     srv(p,8,confres?confres:base,confres?DXGI_FORMAT_R32_FLOAT:g_fmt);
+    srv(p,9,hist_ok?g_luma[prev]:base,hist_ok?DXGI_FORMAT_R32_FLOAT:g_fmt);
     uav(p,0,g_out,g_fmt); uav(p,1,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT);
     uav(p,3,g_warpL[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,4,g_edit[lnew],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav_buffer(p,5,g_drop);
+    uav(p,6,g_luma[next],DXGI_FORMAT_R32_FLOAT);
     consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,0u,fmx,fmy,depth_inverted,spread_alpha());
     c.have_shown=g_landed_valid?1u:0u; c.spread_amount=spread_alpha(); c.pad0=confres?1u:0u;
     c.f0=g_p_steady; c.f1=g_p_band; c.f2=0.0f;
@@ -1779,6 +1945,7 @@ static ID3D12Resource *capture_prism(ID3D12GraphicsCommandList *cl,ID3D12Resourc
     barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
     barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
     barrier(cl,g_warpL[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_warpL[next]=true;
+    barrier(cl,g_luma[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_luma[next]=true;
     barrier(cl,g_edit[lnew],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_edit[lnew]=true;
     barrier(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_srv=true;
     g_lcur=lnew; g_landed_valid=true; g_landed_pending=true;
@@ -1800,39 +1967,45 @@ static ID3D12Resource *compose_prism(ID3D12GraphicsCommandList *cl,unsigned pari
     if(!g_valid) return nullptr;
     const unsigned prev=g_cur,next=1u-g_cur,p=parity&1u;
     const unsigned landed=g_lcur,landedOther=1u-g_lcur;
-    ID3D12Resource *flow=flow_update(cl,base,depth,depth_inverted);
-    const bool use_flow=flow!=nullptr;
-    ID3D12Resource *mvres=use_flow?flow:motion;
-    const float fmx=use_flow?1.0f:msx, fmy=use_flow?1.0f:msy;
+    const bool use_real=g_p_real_mv && motion!=nullptr;
+    ID3D12Resource *flow=use_real?nullptr:flow_update(cl,base,depth,depth_inverted);
+    const bool use_flow=!use_real && flow!=nullptr;
+    ID3D12Resource *mvres=use_real?motion:(use_flow?flow:motion);
+    const float fmx=use_real?msx:(use_flow?1.0f:msx), fmy=use_real?msy:(use_flow?1.0f:msy);
     const bool hist_ok=(mvres!=nullptr);
     const unsigned mode=g_landed_pending?1u:2u;
     ensure_srv(cl,g_shown[prev],g_srv_shown[prev]); ensure_srv(cl,g_guide[prev],g_srv_guide[prev]);
     ensure_srv(cl,g_warpL[prev],g_srv_warpL[prev]); ensure_srv(cl,g_edit[landed],g_srv_edit[landed]);
+    ensure_srv(cl,g_luma[prev],g_srv_luma[prev]);
     ensure_uav(cl,g_shown[next],g_srv_shown[next]); ensure_uav(cl,g_guide[next],g_srv_guide[next]);
-    ensure_uav(cl,g_warpL[next],g_srv_warpL[next]); ensure_uav(cl,g_out,g_out_srv);
+    ensure_uav(cl,g_warpL[next],g_srv_warpL[next]); ensure_uav(cl,g_luma[next],g_srv_luma[next]);
+    ensure_uav(cl,g_out,g_out_srv);
     ++g_since_capture;
     D3D12_RESOURCE_DESC dd{}; if(depth) dd=depth->GetDesc();
     bool depth_ok=depth&&(dd.Format==DXGI_FORMAT_R32_FLOAT||dd.Format==DXGI_FORMAT_R16_FLOAT)&&dd.Width!=0;
     srv(p,0,base,g_fmt); srv(p,1,g_shown[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
     srv(p,2,g_edit[landed],DXGI_FORMAT_R16G16B16A16_FLOAT);
-    srv(p,3,mvres?mvres:base,mvres?(use_flow?DXGI_FORMAT_R32G32_FLOAT:(DXGI_FORMAT)motion->GetDesc().Format):g_fmt);
+    srv(p,3,mvres?mvres:base,mvres?(use_flow?DXGI_FORMAT_R32G32_FLOAT:(DXGI_FORMAT)mvres->GetDesc().Format):g_fmt);
     srv(p,4,depth_ok?depth:base,depth_ok?dd.Format:g_fmt);
     srv(p,5,g_guide[prev],DXGI_FORMAT_R32G32B32A32_FLOAT);
     srv(p,6,g_warpL[prev],DXGI_FORMAT_R16G16B16A16_FLOAT);
     srv(p,7,base,g_fmt);
     ID3D12Resource *confres=use_flow?g_flow_conf[g_fl_cur_out]:nullptr;
     srv(p,8,confres?confres:base,confres?DXGI_FORMAT_R32_FLOAT:g_fmt);
+    srv(p,9,g_luma[prev],DXGI_FORMAT_R32_FLOAT);
     uav(p,0,g_out,g_fmt); uav(p,1,g_shown[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,2,g_guide[next],DXGI_FORMAT_R32G32B32A32_FLOAT);
     uav(p,3,g_warpL[next],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav(p,4,g_edit[landedOther],DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav_buffer(p,5,g_drop);
+    uav(p,6,g_luma[next],DXGI_FORMAT_R32_FLOAT);
     consts_t c{}; fill_consts(c,mvres,depth,hist_ok?1u:0u,mode,fmx,fmy,depth_inverted,spread_alpha());
     c.have_shown=1u; c.spread_amount=spread_alpha(); c.pad0=confres?1u:0u; c.f0=0.0f; c.f1=0.0f; c.f2=0.0f;
     dispatch_prism(cl,p,c);
     barrier(cl,g_shown[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_shown[next]=true;
     barrier(cl,g_guide[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_guide[next]=true;
     barrier(cl,g_warpL[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_warpL[next]=true;
+    barrier(cl,g_luma[next],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_srv_luma[next]=true;
     barrier(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_srv=true;
     g_landed_pending=false;
     g_cur=next; g_last_kind=2; ++g_composes;
