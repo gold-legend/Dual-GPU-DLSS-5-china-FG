@@ -1,10 +1,29 @@
 MGPU PRISM 2.5 (NR KILLER) - INSTALL
 ------------------------------------
 
-Prism 2.5 adds GPU1 Lumenite optical flow and Prism Carry v2 two-stage reuse
-(NRCadence=3 stable default: 1 full NR anchor + 2 reuse frames). Do not set
-NRCadence=1 with this build. See README.md section 4 for the flow algorithm and
-THIRD_PARTY.md / licenses/LumeniteFX-AGNYA.txt for LumeniteFX attribution.
+Prism 2.5 adds GPU1 full-resolution Lumenite optical flow and Prism Carry v2
+two-stage reuse (NRCadence=3 stable default: 1 full NR anchor + 2 reuse frames).
+Do not set NRCadence=1 with this build. Current flow output is full resolution
+(flow=full-res); the old /4 grid has been removed. The current release includes:
+  - GPU1 optical flow: 5-level luma pyramid (/8.. /128), wide /128 ZMSAD coarse
+    search (about +/-15 cells, ~+/-1920 px at 4K), 10-candidate upscale levels,
+    6x6 Lucas-Kanade with 0.02 Tikhonov prior, 3x3 bilateral median, 5-tap patch
+    confidence with fast-drop/slow-rise filtering, two-pass a-trous smoothing,
+    and bilinear /8 -> full-resolution output;
+  - Prism Carry v2: log2 edit, landed edit, launchTrust = saturate(flowTrust *
+    colorTrust), F5 spread (PrismStability=0.30 -> 0.331 per frame at cadence 3),
+    despeckle, variance clipping, colour fingerprint, band split with
+    screen-coordinate LowLandedEdit, and same-depth ring fill;
+  - optional PrismRealMV engine-MV branch (source present, disabled here):
+    Silver Palace must keep PrismRealMV=0 because it has 11 same-size MVEC
+    candidates; Stellar Blade with a single 4K candidate can use PrismRealMV=1.
+  - DLSS FG 2x/4x on GPU1, FGPairFlow=1, FGRealMV=1; Silver Palace snapshot:
+    Passes=1, NRScale=0.54, NRScale1=0.54, NRScale2=0.54, NRScale3=0.64,
+    NRCadence=3, PrismCarry=1, PrismRealMV=0, FrameGen=4, FGX=2, FGMulti=2.
+Known issue (not fixed in this release): fast camera motion over building facades
+can still show large-area ghosting. A tried warp-neighbour low-band change made
+it worse and was reverted. See PARAMETERS_AND_ALGORITHMS.md for the complete
+algorithm notes, parameter table, active 122-key list and rollback notes.
 
 IMPORTANT (mouse input, fixed in this build): the default single-monitor
 configuration uses DcompOverlay=1 + PanelOverPicture=1. The neural picture is
@@ -16,13 +35,13 @@ or switch back to DcompOverlay=1). (中文：默认 DcompOverlay=1 + PanelOverPi
 下鼠键可原生操作神经画面；仅强制 DcompOverlay=0 独立窗口模式时，需要手柄辅助操作
 NR 画面属于机制 bug，推荐玩支持手柄的游戏或切回 DcompOverlay=1。)
 
-This is the experimental Prism 2.0 branch based on MGPU 0.6.0. Read the
-repository's Chinese README.md, INSTALL.md and RESULTS.md for the current
-three-pass and DLSS FG 2x/4x controls, test evidence and known limitations.
-For DLSS FG, the user-supplied nvngx_dlssg.dll goes in the same mgpu subfolder
-as nvngx_dlssnr.dll. Neither NVIDIA module is included or redistributed.
-FrameGen and FGMulti changes require a full game restart. FrameCap is not
-enabled by the shipping configuration.
+This is the experimental Prism 2.5 branch based on MGPU 0.6.0. Read the
+repository's Chinese README.md, PARAMETERS_AND_ALGORITHMS.md, INSTALL.md and
+RESULTS.md for the current three-pass and DLSS FG 2x/4x controls, test evidence
+and known limitations. For DLSS FG, the user-supplied nvngx_dlssg.dll goes in
+the same mgpu subfolder as nvngx_dlssnr.dll. Neither NVIDIA module is included
+or redistributed. FrameGen and FGMulti changes require a full game restart.
+FrameCap is not enabled by the shipping configuration.
 
 Cross-adapter DLSS Neural Rendering: the game renders on one GPU, the neural
 work runs on a second one that is not rendering the game.
