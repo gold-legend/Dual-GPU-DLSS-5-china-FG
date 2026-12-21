@@ -4,21 +4,23 @@
 
 ### 修改思路
 
-- 将 LumeniteFX Kernel 的 Flow 管线移植为 GPU1 的 7 个 D3D12 compute 着色器：亮度金字塔、ZMSAD 粗搜索、Lucas-Kanade 亚像素细化、双边中值、置信度、两遍 à-trous 平滑与 `/4` 输出。
-- 引入 Prism Carry v2 两段式复用：完整 NR 发射帧保存 landed edit，下一复用帧按 `Blend=0.70` 落地混合，后续帧沿 carry + landed warp 追踪，同深度邻域填充新露出区域。
+- 将 LumeniteFX Kernel 的 Flow 管线移植为 GPU1 的 7 个 D3D12 compute 着色器：5 层亮度金字塔、宽范围 `/128` ZMSAD 粗搜索（±15 cell，4K 约 ±1920 px）、10 候选逐级放大、6×6 Lucas-Kanade 亚像素细化 + 0.02 Tikhonov 先验、3×3 双边中值、5 点 patch 置信度与快速下降时间滤波、两遍 à-trous 平滑，最终 `/8 → 全分辨率` 双线性输出（日志 `flow=full-res`，旧 `/4` 网格已移除）。
+- 引入 Prism Carry v2 两段式复用：完整 NR 发射帧保存 landed edit，完整 NR 帧按 `launchTrust = saturate(flowTrust × colorTrust)` 与旧 carry 混合，下一复用帧按 `Blend=0.70` 落地混合，后续帧沿 carry + landed warp 追踪；包含 3×3 despeckle、方差裁剪、颜色指纹、3×3 频带分离、低置信度快速剔除与 2/4/8/16/32 px 同深度填充。
 - 稳定节奏固定为 `NRCadence=3`（1 完整 NR + 2 光流复用）；验证 `NRCadence=1` 连续光流补帧会累积误差产生大波浪，自适应 cadence1 分支已移除。
-- 保留副卡 DLSS FG 2x／4x、FGPairFlow、三遍串行与每遍独立网络／分辨率控制。
-- 面板与叠加层标题更名为 `MGPU Prism 2.5（NR杀手）`。
-- 新增《白银之城》本地参数快照 `configs/silver-palace.ini`；核对剑星／异环／白银之城三份本地配置的关键键。
+- 保留副卡 DLSS FG 2x／4x、FGPairFlow、三遍串行与每遍独立网络／分辨率控制；《白银之城》验收配置为 `Passes=1`、`NRScale=0.54`、`NRScale1=0.54`、`NRScale2=0.54`、`NRScale3=0.64`、`FrameGen=4`、`FGX=2`、`FGMulti=2`、`FGPairFlow=1`、`FGRealMV=1`。
+- 增加可选 `PrismRealMV` 引擎 MV 复用分支：`PrismRealMV=1` 时跳过 GPU1 光流并使用游戏 MV；《剑星》单 4K MV 候选实测 `motion=REAL`、鬼影减轻；《白银之城》有 11 个同尺寸 MVEC 候选，发布配置固定 `PrismRealMV=0`。
+- `LowLandedEdit` 保持当前屏幕坐标 3×3 同深度低频带采样；曾尝试改为 warp 邻域采样以减运动拖影，但会加重建筑拖影，已回退，不包含在本发布中。
+- 面板与叠加层标题保持不变：`MGPU Prism 2.5（NR杀手）`。
+- 新增《白银之城》本地参数快照 `configs/silver-palace.ini`（与运行中的 `mgpu.ini` 逐字节一致，122 个活动键值）与默认 `mgpu.ini`（同活动键值、清晰头注释）；新增 `PARAMETERS_AND_ALGORITHMS.md` 记录全部算法、常量、参数表与回退原因。
 - 新增实验路径源码：双向两侧复用 `src/prism_bidi.cpp`、GPU1 XeSS FG 2x `src/fg_xess.cpp`，默认关闭。
 - 新增 LumeniteFX AGNYA 许可原文 `licenses/LumeniteFX-AGNYA.txt`。
 - 鼠标输入修复：白银之城本地配置和默认 `mgpu.ini` 启用 `DcompOverlay=1` + `PanelOverPicture=1`，神经画面叠加在游戏窗口上，鼠标／键盘由游戏原生接收；同步修正 `DcompOverlay=0` 独立窗口模式的 click-through/NOACTIVATE 焦点处理。
 
 ### 实测与限制
 
-- 白银之城（3070 Ti + 5060 Ti，4K，D3D12）：`engine=PRISM cadence=3 motion=FLOW`，`captures=5523 composes=10800`，约 1:1.96。
-- DLSS FG 2x：`handoffs=16680 generated=16679 presented-gen=16676 presented-real=16677 dropped=2 errors=0 invalid-input=0`。
-- 用户实机观感：大波浪消失，画面达到目标观感约 70%；剩余差距在遮挡边缘、新露出区域与 `/4` 光流细节。
+- 白银之城（3070 Ti + 5060 Ti，4K，D3D12）：`engine=PRISM cadence=3 motion=FLOW flow=full-res`，`captures=6914 composes=13020`，约 1:1.88；插件 SHA-256 `D1EC01A6F4BC5D22CADB58F158B1A4E1D0B7FF35921048811BEDEB1DE87C4B57`，核心源码 `prism_reuse.cpp` SHA-256 `27DE9BD8FCFE1B2F79C698CACF79EB743CFBA84CEEADE0F55882085899E715C5`。
+- DLSS FG：`handoffs=60000 generated=59999 presented-gen=59991 presented-real=59992 dropped=13 errors=0 invalid-input=0`（当前白银运行日志）。
+- 用户实机观感：该版曾被认可为“这个白银之城才是我想要的双显卡异步方案”，回退 warp 坐标低频采样后确认“脏影子没有了”；随后反馈快速运动时建筑立面仍有大面积拖影，**该建筑拖影问题本版未修复，作为已知限制发布**。
 - 光流是屏幕空间估计，不能恢复屏幕外几何；尚无 GTA6／异环实机验收、PresentMon 独立显示对照或多机型长时间记录。
 - 本版为实验性预发布，不保证所有游戏／显卡零闪烁、零拖影或固定帧率提升。
 
