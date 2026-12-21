@@ -9,7 +9,7 @@
   ↓ 按游戏帧序号绑定颜色、深度与运动向量
   ↓ 跨适配器共享堆、copy queue 与 fence，神经结果不回传游戏卡
 副卡 GPU1：DLSS NR 完整求值（每 NRCadence 帧，默认每 3 帧一次）
-  ↓ 同时执行 Lumenite 光流金字塔（/128 → /64 → /32 → /16 → /8 → /4）
+  ↓ 同时执行 Lumenite 光流金字塔（/128 → /64 → /32 → /16 → /8 → 全分辨率）
 副卡 GPU1：Prism PX1／Finish 编辑量拟合与当前原生帧重建
   ↓ 发射帧保存 landed edit；落地帧按 Blend=0.70 与旧 carry 混合
 副卡 GPU1：Prism Carry 复用帧沿光流与深度校验追踪 landed edit
@@ -78,25 +78,30 @@ A、B 按 RGB 三通道保存。拟合用于描述神经编辑如何随亮度变
 
 ### 2. GPU1 Lumenite 光流（`src/prism_reuse.cpp`）
 
-在复用帧与完整 NR 帧开头调用 `flow_update()`，用 GPU1 compute 执行 7 段：
+在复用帧与完整 NR 帧开头调用 `flow_update()`，用 GPU1 compute 执行 7 段，最终输出全分辨率运动场（`flow=full-res`）：
 
-1. 亮度金字塔：`/8` 直接取亮度，box 降采样到 `/16 /32 /64 /128`。
-2. 粗层 `/128`：上一帧光流与零向量二选一，`7×7` 窗口，9 点零均值 SAD（ZMSAD）+ 深度惩罚（深度不一致最高乘 4）。
-3. 逐级放大 `/64→/8`：`3×3` 粗层邻域 + 上一帧光流共 10 候选锦标赛；6×6 高斯窗 Lucas-Kanade 2 次迭代；3×3 双边中值（亮度门限 0.05）。
-4. 置信度 `/8`：pattern 方差相似度、4 邻域空间一致性、运动长度惩罚，接非对称时间 EMA。
-5. 两遍 à-trous 平滑 `/8`：`置信度^3 × 亮度相似 × 深度门控`，dilation 1 后 2。
-6. 双线性上采样 `/8 → /4`，作为 `gMotion` 输出给 Prism。
+1. 亮度金字塔：`/8` 从当前颜色 4×4 采样平均转亮度，再 box 降采样到 `/16 /32 /64 /128`。
+2. 粗层 `/128` 宽范围搜索：上一帧光流（限 ±512 cell）与零向量二选一，9 点零均值 SAD（ZMSAD）+ 深度惩罚（深度不一致最高乘 4）；8 方向多尺度步进 `8 → 4 → 2 → 1`（约 ±15 cell，4K 下约 ±1920 px）再补 ±3 cell 局部搜索。
+3. 逐级放大 `/64→/8`：`3×3` 粗层邻域 + 上一帧光流共 10 候选 ZMSAD 锦标赛；6×6 高斯窗 Lucas-Kanade 2 次迭代 + 0.02 Tikhonov 先验；3×3 双边中值（亮度门限 0.05，至少 3 个有效值）。
+4. 置信度 `/8`：5 点对齐 patch 方差相似度、patch SAD 残差拒绝（`sad/(0.75×contrast+0.02)`）、4 邻域空间一致性、运动长度惩罚，接快速下降／慢速恢复时间 EMA（变差 alpha=1.0，变好 alpha=0.1）。
+5. 两遍 à-trous 平滑 `/8`：`置信度^3 × 亮度相似 × 深度门控`，dilation 1 后 2；无深度时改用光流相似度门控。
+6. 双线性上采样 `/8 → 全分辨率` 写入 `gMotion`；置信度保留在 `/8` 并由 `FlowConfAt` 在完整分辨率双线性采样。旧 `/4` 网格已移除。
 
 光流仅用于 Prism 复用 warp，不替代游戏 MV 给 DLSS FG；复用帧的合成结果不回写 NGX 历史。
 
 ### 3. Prism Carry v2 两段式时序
 
-- **发射帧（完整 NR 帧）**：先沿上一帧 carry 显示旧 landed edit；新 NR 结果只算成新的 `log2(neural/base)` 并保存为 landed edit，不在本帧直接显示。
-- **落地帧（下一复用帧）**：发射帧的进行中 warp 转为 landed warp，通过深度校验采样新的 landed edit，按 `Blend=0.70` 与旧 carry 混合后显示。
-- **后续复用帧**：沿 carry + landed warp 追踪，避免逐帧二次重采样；深度不连续的新露出区域用 2／4／8／16／32 px 同深度邻域填充。
-- **稳定约束**：完整帧 `Steady=0.50`、`PrismBand=±0.06` 档窄带限制只压偏差；`PrismStability=0.30` 控制 carry 扩散强度；`ReuseGuardMaxDropped=0.0` 关闭额外丢弃门限。
+- **发射帧（完整 NR 帧）**：先沿上一帧 carry 显示旧状态；新 NR 结果算成 `log2(neural/base)`，做 3×3 邻域 despeckle（±0.1 stop）、旧 carry 方差裁剪（±0.1）和 `Steady=0.50` / `Band=0.06` 窄带限制后保存为 landed edit；完整 NR 帧本身按 `launchTrust = saturate(flowTrust × colorTrust)`、`launchFresh = lerp(1.0, alpha, launchTrust)` 与旧 carry 混合，避免错误匹配残留移动边缘鬼影。
+- **落地帧（下一复用帧）**：进行中 warp 转为 landed warp，通过深度校验采样 landed edit；失败时用 2／4／8／16／32 px 同深度环形邻域回退，最后兜底同像素 landed edit。
+- **后续复用帧**：沿 carry + landed warp 追踪；深度校验 + 3×3 log-luma 颜色指纹（范围内 0.25 stop 满信任，偏出 0.5 stop 信任归零）；失败时用同深度邻域填充并继承 warp。
+- **频带分离**：`low = LowLandedEdit(p, n)` 在当前屏幕坐标取 3×3（±2 px）同深度 landed edit 平均；`high = n − low`。低频带在 landed 可用时保留，高频带乘 `alpha × flowTrust × colorTrust`。屏幕坐标实现用于避免 warp 坐标邻域采样把地面低频暗部拖成脏影子。
+- **F5 分摊与置信度**：`PrismStability=0.30` 对应每周期 `target=0.70`，`NRCadence=3` 时 `spread_alpha=0.331`；`flowTrust = smoothstep(0.05, 0.45, flowConf)`，`alpha = lerp(gBlend+0.30, gBlend, flowTrust)`。`PrismSteady`／`PrismBand` 控制完整帧窄带，`ReuseGuardMaxDropped=0.0` 关闭旧丢弃门限。
 
-此前版本的“新 NR 结果当帧直接显示、下帧复用旧 carry”会在两者噪声／亮度不一致时产生整屏硬切闪烁；两段式落地让新编辑先成为待落地场，下一帧再以混合方式接管，从而消除该闪烁源。
+此前版本的“新 NR 结果当帧直接显示、下帧复用旧 carry”会在两者噪声／亮度不一致时产生整屏硬切闪烁；两段式落地让新编辑先成为待落地场，下一帧再以混合方式接管，从而消除该闪烁源。`NRCadence=1` 连续光流补帧会累积误差产生大波浪，不在发布路径中。
+
+### 4. `PrismRealMV` 引擎 MV 可选分支
+
+`PrismRealMV=1` 且存在引擎 `motion` 时，`capture_prism`／`compose_prism` 跳过 `flow_update()`，直接使用游戏 MV，此时 `FlowConfAt` 返回 1.0。该分支在《剑星》单 4K MV 候选上实测 `motion=REAL` 并减轻鬼影；《白银之城》有 11 个同尺寸 1920×1080 MVEC 候选，开启会导致误选与静止／运动闪烁，因此发布配置为 `PrismRealMV=0`，继续使用 GPU1 光流。
 
 ## 六、DLSS FG 2x／4x 与 FGPairFlow
 
