@@ -20,7 +20,8 @@ void configure_guard(float max_dropped);
 // Prism Core 1.5.1 / Quasar 1.10.1 style carry: log2(neural/base) edit, a
 // landed-edit texture, a depth-checked warp back to the launch frame, same-depth
 // hole fill, Stability on the landed blend and narrow-band Steady on full frames.
-void configure_prism(bool enabled, float stability, float steady, float steady_band);
+void configure_prism(bool enabled, float stability, float steady, float steady_band,
+                     bool prefer_real_mv = false);
 void set_cadence(unsigned cadence);
 
 // Full NR frame: capture detail = neural - base, then show the F5-spread full
