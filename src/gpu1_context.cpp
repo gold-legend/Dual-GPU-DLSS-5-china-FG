@@ -21553,7 +21553,8 @@ void stream_request()
         ini_read_flag("PrismCarry"),
         ini_read_float("PrismStability", 0.30f),
         ini_read_float("PrismSteady", 0.50f),
-        ini_read_float("PrismBand", 0.06f));
+        ini_read_float("PrismBand", 0.06f),
+        ini_read_flag("PrismRealMV"));
     mgpu::reuse::set_cadence(s.nr_cadence);
     if (s.local_nr)
     {
