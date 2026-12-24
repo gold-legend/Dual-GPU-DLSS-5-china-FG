@@ -2700,6 +2700,13 @@ void DrawPanel(UINT bw, UINT bh, float dt)
         case kCadence: {
             // Simple user-facing modes: 每1帧 = every-frame full NR (NRCadence=1);
             // 每2帧 = uniform 2-reuse cadence3 (capture every 3 consumed frames).
+            // LockEvery1=1 pins every-1 full NR and hides the reuse option.
+            if (mgpu::gpu1::ui_every1_locked())
+            {
+                (void)Segments(r, cx1 - U(240), sy, cx1, sh, {L"每1帧全量NR（已锁定）"}, 0, 1, 0, &hover, dt, false);
+                if (focused) panel.hoverOption = hover;
+                break;
+            }
             const int cur = n.cadence == 3 ? 1 : 0;
             clicked = Segments(r, cx1 - U(240), sy, cx1, sh, {L"每1帧全量NR", L"每2帧"}, cur, 2, 0, &hover, dt, true);
             int want = clicked;
