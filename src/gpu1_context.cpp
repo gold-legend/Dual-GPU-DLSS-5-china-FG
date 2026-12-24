@@ -11583,6 +11583,23 @@ namespace
                 }
             }
 
+            // P7.3: an identical value is a no-op. The panel can call the setter
+            // every frame while a control is held or the displayed value differs
+            // from the running session's; rewriting and logging mgpu.ini each
+            // time churns the disk and floods the log without changing anything.
+            if (is_key)
+            {
+                size_t ee = e;
+                if (ee > i && buf[ee - 1] == '\r') --ee;
+                const size_t ll = ee - p;
+                const size_t nl = strlen(line_new);
+                if (ll == nl && memcmp(buf + p, line_new, nl) == 0)
+                {
+                    free(buf); free(out);
+                    return true;
+                }
+            }
+
             if (is_key && !replaced)
             {
                 const size_t nl = strlen(line_new);
@@ -15673,6 +15690,28 @@ namespace
             }
             const auto pe = mgpu::b1::pass_extent(s.width, s.height, scale);
             const unsigned pw = pe.width, ph = pe.height;
+            // R370b: while the NRS feature is armed, a live work-extent change
+            // resizes the pass under an existing NGX/Prism history. On PBZ a
+            // 0.74 -> 0.997 drag was applied live after the native/NRS guard
+            // missed it (0.997 is still "scaled"), which doubled NGX cost
+            // (14 -> 28 ms), stalled the GPU1 queue and left hundreds of
+            // depth/MV seals unbound for FG. The ini key already holds the
+            // requested value; defer every NRScale edit to the next launch,
+            // exactly as the P7.2 write-banner and R370 log already state.
+            if (s.nrs_on && s.nrs_pw[pass] != 0u)
+            {
+                if (std::fabs(scale - s.nrs_pscale[pass]) > 1e-4f ||
+                    pw != s.nrs_pw[pass] || ph != s.nrs_ph[pass])
+                {
+                    char ld[280];
+                    snprintf(ld, sizeof ld,
+                             "[MGPU][R370] pass %u scale %.3f -> %.3f deferred to next launch; "
+                             "the armed NRS session is not resized live.",
+                             pass + 1u, (double)s.nrs_pscale[pass], (double)scale);
+                    mgpu::diag::warn(ld);
+                }
+                continue;
+            }
             if (s.nrs_on && s.nrs_sw != 0u && (pw > s.nrs_sw || ph > s.nrs_sh))
             {
                 char l[220];
@@ -16078,10 +16117,21 @@ namespace
             s.carry_tol = ini_read_float("PrismCarryDepthTol", 0.02f);
             if (s.carry_tol < 0.0f) s.carry_tol = 0.0f;
             s.carry_valid = false;
+            // R376b: PrismCarryBlend=0 means "no carry blend". Skip the whole pass:
+            // a zero-weight lerp is a no-op visually, but on 4K it still costs a full
+            // 3840x2160 dispatch + readback barrier (~7 ms of GPU1 post) every job.
+            // PrismCarry itself stays untouched: it also selects the PRISM-CARRY
+            // reuse engine (composes=0), which is the fast NR path on 4K.
+            if (s.carry_on != 0u && s.carry_blend <= 0.0001f)
+            {
+                s.carry_on = 0u;
+                mgpu::diag::info("[MGPU][R376b] PrismCarryBlend=0: final carry pass skipped "
+                                 "(PRISM-CARRY reuse engine unaffected)");
+            }
             if (s.carry_on != 0u)
                 mgpu::diag::info("[MGPU][R376] PrismCarry=1: 1.1-era cross-frame temporal carry armed "
-                                 "(blend=0.50, depthTol=0.02) - damps NR feedback oscillation; "
-                                 "depth-gated, motion is never smeared.");
+                                 "(depth-gated lerp) - damps NR feedback oscillation; "
+                                 "motion is never smeared.");
             // R299: ONE KEY. The NRScale key must be PRESENT; absent = this whole path is off
             // and the arm is identical to main (ini_read_float's 1.0 default no longer turns it on).
             // R401 (2026-11-21): free scaling - the valid range is 0.05..4.0 on each axis.
