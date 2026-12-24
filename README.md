@@ -1,4 +1,6 @@
-# MGPU Prism 2.5（NR杀手）
+# MGPU Prism 2.5（NR杀手）| Dual-GPU DLSS 5 Neural Rendering
+**关键词：** 双显卡、双卡、老显卡、双卡各自一遍 NR、神经渲染、副卡、DLSS NR、DLSS 5、光流复用、Prism、帧生成、ReShade。  
+**Keywords:** dual-GPU, dual GPU, multi-GPU, second GPU, old GPU, DLSS NR, DLSS 5, neural rendering, Prism, optical-flow reuse, frame generation, ReShade, RTX 30/40/50.
 
 **专为《GTA6》《白银之城》《异环》等次世代重型作品开发的双卡神经渲染项目：主卡渲染游戏，副卡执行 DLSS NR、Prism 2.5 光流复用、神经呈现与 DLSS Frame Generation，目标是把双卡链路压到超高的性能表现。**
 
