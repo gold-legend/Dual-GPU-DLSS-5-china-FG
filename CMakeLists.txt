@@ -22,6 +22,7 @@ add_library(mgpu_bridge SHARED
     src/diag.cpp
     src/adapter.cpp
     src/adapter_selection.cpp
+    src/engine_detect.cpp   # read-only engine recognition (UE window/naming/proxy)
     src/worker.cpp
     src/gpu1_context.cpp
     # P9.1: the lateral acquisition probe. Self-contained - it holds every
@@ -71,8 +72,11 @@ add_library(mgpu_bridge SHARED
     src/prism_sync.cpp
     # PWARP: late-frame edit reprojection onto the latest game colour (PrismWarp=1).
     src/prism_warp.cpp
-    # NR frame reuse: anchor-edit + elapsed-frame MV (single operator).
+    # BIDI: strict period-2 two-sided frame reuse for NRCadence=2 (DLSSNR-AMD schedule).
+    src/prism_bidi.cpp
+    # NR frame reuse: anchor-edit + elapsed-frame MV (single operator) for NRCadence=3.
     src/prism_reuse.cpp
+src/prism_reuse2.cpp
     # PX1: three independent current-frame GuidedFit/Compose instances. The
     # multi-pass wrapper includes prism_x1.cpp with isolated state per pass.
     src/prism_x1_multi.cpp
