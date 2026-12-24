@@ -15,8 +15,8 @@ namespace
 {
     std::atomic<bool> g_shs{false}, g_fdiag{false}, g_tact{false}, g_perf{false}, g_pf{false},
                       g_prod{false}, g_t0{false}, g_slm{false}, g_bcg{false}, g_nofb{false},
-                      g_pah{false}, g_pst{false}, g_pp{false}, g_fcp{false};
-    std::atomic<int>  g_slc{0}, g_fc{0};
+                      g_pah{false}, g_pst{false}, g_pp{false}, g_fcp{false}, g_fca{false}, g_fae{false};
+    std::atomic<int>  g_slc{0}, g_fc{0}, g_fac{0};
     std::mutex g_mx;
     mgpu::tdiag::config g_tc;
     mgpu::perf::config  g_pc;
@@ -72,7 +72,7 @@ void load(const char *b, std::size_t n)
     pc.enabled = perf;
     { const int v = num(b, n, "PerfLines", -1); if (v >= 0 && v <= 100000) pc.line_budget = (unsigned)v; }
     pc.prefetch = is1(b, n, "PerfPrefetch");
-    { const int v = num(b, n, "PerfPrefetchMax", -1); if (v >= 0 && v <= 4) pc.prefetch_max = (unsigned)v; }
+    { const int v = num(b, n, "PerfPrefetchMax", -1); if (v >= 0 && v <= 32) pc.prefetch_max = (unsigned)v; }
 
     // ---- producer cost (T1.16) ----
     mgpu::pdiag::config dc;
@@ -104,10 +104,14 @@ void load(const char *b, std::size_t n)
         g_fcp.store(fc != nullptr, std::memory_order_relaxed);
         const int v = fc != nullptr ? atoi(fc) : 0;
         g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed);
+        g_fca.store(is1(b, n, "FrameCapAuto"), std::memory_order_relaxed);
+        const char *nn = val(b, n, "Neural");
+        g_fae.store(nn == nullptr || atoi(nn) != 0, std::memory_order_relaxed);
+        g_fac.store(0, std::memory_order_relaxed);
     }
 
     const bool any = g_shs || g_fdiag || tact || perf || prod || g_slm || g_slc.load() != 0 || g_bcg || g_nofb ||
-                     g_pah || g_pst || g_pp || g_fcp;
+                     g_pah || g_pst || g_pp || g_fcp || g_fca;
     if (any && !g_said)
     {
         g_said = true;
@@ -116,11 +120,11 @@ void load(const char *b, std::size_t n)
             "[MGPU][R300] T1.19 CONTRIBUTED KEYS ON: SceneHandleSet=%d FeatureDiag=%d temporal=%d "
             "(TemporalDiag=%d MV=%s ResetK=%u Tuple=%d JitterSlot=%d) Perf11=%d PerfPrefetch=%d ProducerDiag=%d Gpu0Timers=%d "
             "SLTagsMvec=%d SLTagsCapture=%d BetterConsoleGuard=%d DcompNoFallback=%d PanelAutoHeight=%d PanelStats=%d "
-            "PanelPersist=%d FrameCap=%s%d. Every key not listed as 1 here runs the live path.",
+            "PanelPersist=%d FrameCap=%s%d FrameCapAuto=%d. Every key not listed as 1 here runs the live path.",
             g_shs ? 1 : 0, g_fdiag ? 1 : 0, tact ? 1 : 0, diag ? 1 : 0, mv_single ? "single" : "multiply", tc.reset_k,
             tup ? 1 : 0, jslot ? 1 : 0, perf ? 1 : 0, (perf && pc.prefetch) ? 1 : 0, prod ? 1 : 0, t0 ? 1 : 0,
             g_slm ? 1 : 0, g_slc.load(), g_bcg ? 1 : 0, g_nofb ? 1 : 0, g_pah ? 1 : 0, g_pst ? 1 : 0, g_pp ? 1 : 0,
-            g_fcp ? "" : "absent/", g_fc.load());
+            g_fcp ? "" : "absent/", g_fc.load(), g_fca ? 1 : 0);
         mgpu::diag::info(l);
     }
 }
@@ -142,7 +146,30 @@ bool dcomp_no_fallback()    { return g_nofb.load(std::memory_order_relaxed); }
 bool panel_auto_height()    { return g_pah.load(std::memory_order_relaxed); }
 bool panel_stats()          { return g_pst.load(std::memory_order_relaxed); }
 bool panel_persist()        { return g_pp.load(std::memory_order_relaxed); }
-bool frame_cap_present()    { return g_fcp.load(std::memory_order_relaxed); }
-int  frame_cap()            { return g_fc.load(std::memory_order_relaxed); }
+bool frame_cap_present()    { return g_fcp.load(std::memory_order_relaxed) || g_fca.load(std::memory_order_relaxed); }
+// Auto mode tracks the GPU1 XeSS present throughput. It must also control
+// the source when NR is OFF: otherwise the game produces (e.g. 111fps) more
+// than the 3070 Ti can feed to XeFG (104 output = 52 real/s) and the panel
+// shows fewer displayed frames than produced. Reference gated this on g_nrOn
+// only because its two-sided NR path still ran under the cap; here XeFG needs
+// the cap independently of the neural toggle.
+bool frame_cap_auto()       { return g_fca.load(std::memory_order_relaxed); }
+int  frame_cap()
+{
+    // Mode 1 (FrameCapAuto=1) is exclusive: it never falls back to the manual
+    // FrameCap value. With NR off / mult<2 the effective cap is 0 (uncapped),
+    // matching 2RadeonNR NrAutoFrameLimitActive + AmdNrOnPostPresent.
+    if (g_fca.load(std::memory_order_relaxed))
+        return frame_cap_auto() ? g_fac.load(std::memory_order_relaxed) : 0;
+    return g_fc.load(std::memory_order_relaxed);
+}
+int  frame_cap_manual()     { return g_fc.load(std::memory_order_relaxed); }
 void set_frame_cap(int v)   { g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed); }
+int  auto_frame_cap()       { return g_fac.load(std::memory_order_relaxed); }
+void set_auto_frame_cap(int v) { g_fac.store((v >= 20 && v <= 240) ? v : 0, std::memory_order_relaxed); }
+void set_auto_frame_cap_enabled(bool on)
+{
+    g_fae.store(on, std::memory_order_relaxed);
+    if (!on) g_fac.store(0, std::memory_order_relaxed);
+}
 }

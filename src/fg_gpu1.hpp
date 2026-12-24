@@ -38,11 +38,13 @@ uint64_t bind_color(uint64_t current, uint64_t previous, uint64_t seal_qpc);
 // the caller can advance its elapsed-frame anchor, like XeSS).
 bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
             ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el,
-            uint64_t game_frame);
+            uint64_t game_frame, bool fresh_input = true);
 
 // True only when this module's single pacing thread presents this output.
 // A false return always means the worker presents the current real nr_final.
 bool handoff(float r, float g, float b);
+void set_every1(bool on);   // every-1: keep the Prism 2.4 pacing (no late generation skip)
+void set_late_drop(bool on); // allow dropping a generated frame that is late past half the interval
 
 // Join outside the stream lock; its present path takes that lock.
 void stop();

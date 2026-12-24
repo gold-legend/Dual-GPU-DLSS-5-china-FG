@@ -38,6 +38,8 @@ using populate_fn = NVSDK_NGX_Result (NVSDK_CONV *)(NVSDK_NGX_Parameter *);
 using create_fn = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D12GraphicsCommandList *, NVSDK_NGX_Feature, NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
 using evaluate_fn = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D12GraphicsCommandList *, const NVSDK_NGX_Handle *, const NVSDK_NGX_Parameter *, void *);
 using release_fn = NVSDK_NGX_Result (NVSDK_CONV *)(NVSDK_NGX_Handle *);
+using fg_d3dcompile_fn = HRESULT (WINAPI *)(LPCVOID, SIZE_T, LPCSTR, const void *, void *,
+                                            LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 
 struct set_t
 {
@@ -75,10 +77,18 @@ float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
 bool g_invert_mv = false, g_mv_pixels = true;
 ID3D12Fence *g_eval_fence = nullptr;
 uint64_t g_eval_value = 0;
+ID3D12RootSignature *g_opaque_rs = nullptr;
+ID3D12PipelineState *g_opaque_pso = nullptr;
+ID3D12DescriptorHeap *g_opaque_heap = nullptr;
+UINT g_opaque_inc = 0;
+unsigned long long g_opaque_dispatches = 0;
 
 unsigned long long g_made = 0, g_nomv = 0, g_busy_skips = 0, g_errors = 0;
 unsigned long long g_evals = 0, g_fallbacks = 0, g_half_n = 0;
 std::atomic<unsigned long long> g_pres_gen{0}, g_pres_real{0}, g_handoffs{0}, g_dropped{0};
+std::atomic<bool> g_every1{true};
+std::atomic<bool> g_late_drop{true};
+std::atomic<unsigned long long> g_late_skips{0};
 double g_half_sum = 0, g_ema_ms = 0;
 bool g_pace = true;
 bool g_pair_flow = true;                // FGPairFlow: global default ON; 0 opts out.
@@ -111,9 +121,12 @@ struct job_t
 };
 std::mutex g_mx;
 std::condition_variable g_cv;
+std::condition_variable g_room;
 std::thread *g_thread = nullptr;
-bool g_has_job = false, g_stop = false;
-job_t g_job;
+bool g_stop = false;
+constexpr unsigned JOBQ = SETS;
+job_t g_jobs[JOBQ];
+unsigned g_qhead = 0, g_qtail = 0, g_qcount = 0;
 std::atomic<bool> g_thread_failed{false};
 LARGE_INTEGER g_last_handoff{};
 ID3D12Fence *g_pfence = nullptr;
@@ -414,6 +427,153 @@ bool extents(ID3D12Resource *r, unsigned &w, unsigned &h, DXGI_FORMAT &fmt)
     return true;
 }
 
+// FG OPAQUE: the bridge's composition swapchain is R10G10B10A2 and DComp
+// blends it as premultiplied alpha. R375/R372/pfinish already force a=1 on the
+// native NR output; DLSSG's interpolated outputs are UAVs written by NGX with
+// no alpha guarantee, and fg::present() copies them straight into that
+// composition chain. When alpha is below 1 the game's native frame behind the
+// visual bleeds through. One in-place UAV dispatch makes every generated frame
+// opaque before it is handed to the presenter.
+void opaque_release()
+{
+    if (g_opaque_pso != nullptr) { g_opaque_pso->Release(); g_opaque_pso = nullptr; }
+    if (g_opaque_heap != nullptr) { g_opaque_heap->Release(); g_opaque_heap = nullptr; }
+    if (g_opaque_rs != nullptr) { g_opaque_rs->Release(); g_opaque_rs = nullptr; }
+    g_opaque_inc = 0;
+}
+
+bool opaque_arm(ID3D12Device *dev)
+{
+    opaque_release();
+    if (dev == nullptr) return false;
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    fg_d3dcompile_fn compile = (dc != nullptr)
+        ? (fg_d3dcompile_fn)GetProcAddress(dc, "D3DCompile") : nullptr;
+    if (compile == nullptr)
+    {
+        if (dc != nullptr) FreeLibrary(dc);
+        mgpu::diag::error("[MGPU][FG][OPAQUE] d3dcompiler_47 unavailable - FG stays off because "
+                          "generated frames would leak the game through the DComp alpha channel.");
+        return false;
+    }
+    static const char *const kOpaqueHlsl =
+        "RWTexture2D<float4> gOut : register(u0);\n"
+        "[numthreads(8,8,1)] void CS(uint3 id : SV_DispatchThreadID) {\n"
+        "    uint w, h; gOut.GetDimensions(w, h);\n"
+        "    if (id.x >= w || id.y >= h) return;\n"
+        "    float4 c = gOut[id.xy];\n"
+        "    gOut[id.xy] = float4(c.rgb, 1.0);\n"
+        "}\n";
+    ID3DBlob *code = nullptr, *err = nullptr;
+    HRESULT hr = compile(kOpaqueHlsl, strlen(kOpaqueHlsl), "fg_opaque_alpha", nullptr, nullptr,
+                         "CS", "cs_5_0", 0, 0, &code, &err);
+    FreeLibrary(dc);
+    if (FAILED(hr) || code == nullptr)
+    {
+        if (err != nullptr) { mgpu::diag::error("[MGPU][FG][OPAQUE] shader compile failed"); err->Release(); }
+        if (code != nullptr) code->Release();
+        return false;
+    }
+    D3D12_DESCRIPTOR_RANGE range{};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    range.NumDescriptors = 1u;
+    range.BaseShaderRegister = 0u;
+    range.RegisterSpace = 0u;
+    range.OffsetInDescriptorsFromTableStart = 0u;
+    D3D12_ROOT_PARAMETER rp{};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp.DescriptorTable.NumDescriptorRanges = 1u;
+    rp.DescriptorTable.pDescriptorRanges = &range;
+    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd{};
+    rsd.NumParameters = 1u;
+    rsd.pParameters = &rp;
+    rsd.NumStaticSamplers = 0u;
+    rsd.pStaticSamplers = nullptr;
+    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    ID3DBlob *sig = nullptr;
+    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+    if (FAILED(hr) || sig == nullptr)
+    {
+        if (err != nullptr) err->Release();
+        if (sig != nullptr) sig->Release();
+        code->Release();
+        return false;
+    }
+    hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_opaque_rs));
+    sig->Release();
+    if (FAILED(hr) || g_opaque_rs == nullptr)
+    {
+        code->Release();
+        opaque_release();
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g_opaque_rs;
+    pd.CS.pShaderBytecode = code->GetBufferPointer();
+    pd.CS.BytecodeLength = code->GetBufferSize();
+    hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_opaque_pso));
+    code->Release();
+    if (FAILED(hr) || g_opaque_pso == nullptr)
+    {
+        opaque_release();
+        return false;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = SETS * 3u;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hd.NodeMask = 0;
+    hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_opaque_heap));
+    if (FAILED(hr) || g_opaque_heap == nullptr)
+    {
+        opaque_release();
+        return false;
+    }
+    g_opaque_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_opaque_heap->GetCPUDescriptorHandleForHeapStart();
+    for (unsigned k = 0; k < SETS; ++k)
+    {
+        for (unsigned j = 0; j < 3u; ++j)
+        {
+            if (g_set[k].gen[j] == nullptr) { opaque_release(); return false; }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = (DXGI_FORMAT)g_i.fmt;
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            ud.Texture2D.MipSlice = 0u;
+            ud.Texture2D.PlaneSlice = 0u;
+            dev->CreateUnorderedAccessView(g_set[k].gen[j], nullptr, &ud, cpu);
+            cpu.ptr += g_opaque_inc;
+        }
+    }
+    mgpu::diag::info("[MGPU][FG][OPAQUE] generated frames forced to alpha=1 before DComp present "
+                     "(in-place UAV pass, R10G10B10A2).");
+    return true;
+}
+
+void opaque_force(ID3D12GraphicsCommandList *cl, unsigned set_k, unsigned gen_j)
+{
+    if (cl == nullptr || g_opaque_rs == nullptr || g_opaque_pso == nullptr || g_opaque_heap == nullptr) return;
+    if (set_k >= SETS || gen_j >= 3u) return;
+    ID3D12Resource *tex = g_set[set_k].gen[gen_j];
+    if (tex == nullptr) return;
+    // DLSSG writes the interpolated texture as a UAV and leaves it in that
+    // state; this barrier orders those writes before the read-modify-write.
+    D3D12_RESOURCE_BARRIER ub{};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    ub.UAV.pResource = tex;
+    cl->ResourceBarrier(1u, &ub);
+    ID3D12DescriptorHeap *heaps[1] = { g_opaque_heap };
+    cl->SetDescriptorHeaps(1u, heaps);
+    cl->SetComputeRootSignature(g_opaque_rs);
+    cl->SetPipelineState(g_opaque_pso);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_opaque_heap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += (UINT64)(set_k * 3u + gen_j) * (UINT64)g_opaque_inc;
+    cl->SetComputeRootDescriptorTable(0u, gpu);
+    cl->Dispatch((g_i.w + 7u) / 8u, (g_i.h + 7u) / 8u, 1u);
+    ++g_opaque_dispatches;
+}
+
 NVSDK_NGX_Result evaluate(ID3D12GraphicsCommandList *cl, set_t &set, ID3D12Resource *out,
                           ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el,
                           bool reset, unsigned long long fid,
@@ -524,7 +684,22 @@ bool present_job(const job_t &job, UINT64 &fence)
     };
     const double t0 = (double)job.t0.QuadPart * k;
     if (k <= 0.0 || job.pace <= 1)
+    {
+        // A queued pair that is already late must not show gen+real back-to-back
+        // or stall the real frame. Preserve real-frame order: drop only the
+        // generated in-between frame, then present the real frame immediately.
+        // Every-1 and uniform 2-reuse cadence 3 use Prism 2.4's pacing instead:
+        // that late-drop is itself a skipped in-between frame (a periodic jump
+        // on motion) on fast every-frame NR, and cadence 3 hands a pair off on
+        // every composed frame too (the 2026-12-24 Pino run dropped 4047 of
+        // 22152 generated frames here, holding output to 1.82x instead of 2x).
+        if (g_late_drop.load(std::memory_order_relaxed) && job.pace == 1 && job.half_ms > 0.0 && now() > t0 + job.half_ms * 0.5)
+        {
+            g_late_skips.fetch_add(1, std::memory_order_relaxed);
+            return present(n);
+        }
         return mgpu::fgpace::pair_relative(t0, job.pace == 0 ? 0.0 : job.half_ms, n, wait_abs, present);
+    }
     if (job.pace == 2 && n != 0u)
     {
         // scene times: the n gen frames at (k+1)/(n+1) of the span, the real one at the span's end
@@ -546,9 +721,13 @@ void thread_main()
         job_t job;
         {
             std::unique_lock<std::mutex> lk(g_mx);
-            g_cv.wait(lk, [] { return g_has_job || g_stop; });
-            if (g_stop && !g_has_job) return; // Finish an accepted real/generated pair before stopping.
-            job = g_job; g_has_job = false;
+            g_cv.wait(lk, [] { return g_qcount > 0|| g_stop; });
+            if (g_stop && g_qcount == 0) return; // Finish every accepted real/generated pair before stopping.
+            job = g_jobs[g_qhead];
+            g_qhead = (g_qhead + 1u) % JOBQ;
+            --g_qcount;
+            lk.unlock();
+            g_room.notify_one();
         }
         UINT64 fence = 0;
         const bool ok = present_job(job, fence);
@@ -615,11 +794,12 @@ bool arm(const arm_info &i)
     if (!ini_ok || fgv != 4) return false;
     if (i.ndev == nullptr || i.nqueue == nullptr || i.w == 0 || i.h == 0 || i.game_luid == 0) return false;
     g_tried = g_up = false; g_k = 0; g_fid = g_last_eval_fid = g_last_eval_color = 0;
+    g_opaque_dispatches = 0;
     g_need_reset = true; g_eval_value = 0; g_mfc_max = 0;
     g_fgx_refused = false; g_fgx_fallback_said = false;
     g_phase_refused = g_phase_said = false; g_phase_pairs = g_phase_nofit = 0;
     g_made = g_nomv = g_busy_skips = g_errors = g_evals = g_fallbacks = 0;
-    g_pres_gen.store(0); g_pres_real.store(0); g_handoffs.store(0); g_dropped.store(0);
+    g_pres_gen.store(0); g_pres_real.store(0); g_handoffs.store(0); g_dropped.store(0); g_late_skips.store(0);
     g_half_sum = 0; g_half_n = 0; g_ema_ms = 0; g_last_handoff.QuadPart = 0;
     g_scene.reset(); g_clk.reset(); g_clk.clear_counts(); g_abs.reset(); g_abs.clear_counts();
     g_dgate.reset(); g_dgate.clear_counts(); g_dgate_t.QuadPart = 0; g_dgate_real_only = 0;
@@ -650,7 +830,16 @@ bool arm(const arm_info &i)
         mgpu::diag::error("[MGPU][FG] buffers/fences could not be created; FG stays off");
         return false;
     }
+    if (!opaque_arm(i.ndev))
+    {
+        free_sets();
+        if (g_eval_fence != nullptr) { g_eval_fence->Release(); g_eval_fence = nullptr; }
+        if (g_pfence != nullptr) { g_pfence->Release(); g_pfence = nullptr; }
+        mgpu::diag::error("[MGPU][FG] opaque generated-frame pass unavailable; FG stays off");
+        return false;
+    }
     g_armed = true;
+    mgpu::fgpair::set_queue(i.nqueue);
     mgpu::fgpair::arm(i.ndev, g_pair_flow, i.w, i.h, i.fmt);
     g_on.store(true, std::memory_order_release);
     char pace_line[560];
@@ -712,7 +901,8 @@ unsigned dynamic_step()
 }
 
 bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
-            ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el, uint64_t game_frame)
+            ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el,
+            uint64_t game_frame, bool fresh_input)
 {
     if (cl == nullptr || nr_final == nullptr || game_frame == 0 || (!on() && !g_diagnose)) return false;
     if (g_thread_failed.load(std::memory_order_acquire)) { fail_for_arm("the presentation thread failed"); return false; }
@@ -746,14 +936,43 @@ bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
     transition(cl, set.real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cl, nr_final, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
+    // Fresh-only FG input: a reused NR frame is still presented, but it is not
+    // fed to PairFlow or DLSSG. The next fresh NR frame therefore pairs with
+    // the previous fresh NR frame, and the reuse frame never becomes FG history.
+    if (!fresh_input)
+    {
+        set.frame = game_frame; set.gen_n = 0; set.handed = false; set.phase = 0.0f;
+        set.elapsed = mv_el > 0.0f ? mv_el : 1.0f;
+        g_k = (g_k + 1u) % SETS;
+        return false;
+    }
+
     ID3D12Resource *eval_mvec = mvec;
     bool pair_flow = false, pair_estimated = false;
-    if (mgpu::fgpair::active())
+    // Real MV is primary (scaled by elapsed game frames). PairFlow fills only
+    // pixels whose real MV is missing / near zero, for every cadence.
+    // ExperimentalFG: bypass PairFlow entirely and feed DLSSG the game's real
+    // MV directly, paired with pass1's every-frame NR output.
+    const bool exp_fg_real_mv = mgpu::gpu1::exp_fg_enabled();
+    if (mgpu::fgpair::active() && !exp_fg_real_mv)
     {
-        ID3D12Resource *estimated = mgpu::fgpair::record(cl, set.real, g_k, &pair_estimated);
+        unsigned mw = 0, mh = 0; DXGI_FORMAT mf = DXGI_FORMAT_UNKNOWN;
+        float rsx = 0.0f, rsy = 0.0f;
+        if (mvec != nullptr && extents(mvec, mw, mh, mf))
+        {
+            const float sign = g_invert_mv ? -1.0f : 1.0f;
+            rsx = sign * g_i.mvec_scale_x * mv_el / (g_mv_pixels ? 1.0f : (float)mw);
+            rsy = sign * g_i.mvec_scale_y * mv_el / (g_mv_pixels ? 1.0f : (float)mh);
+        }
+        ID3D12Resource *estimated = mgpu::fgpair::record(cl, set.real, g_k, mvec,
+            mv_el > 0.0f ? mv_el : 1.0f, rsx, rsy, &pair_estimated);
         if (estimated != nullptr) { eval_mvec = estimated; pair_flow = true; }
         if (pair_estimated && g_evals == (g_fgx >= 4 ? 3u : 1u))
-            mgpu::diag::info("[MGPU][FG][PairFlow] first non-reset frame-pair estimate submitted; DLSSG MvecScale=(1,1), NR vector path unchanged.");
+            mgpu::diag::info("[MGPU][FG][PairFlow] hybrid field submitted as DLSSG MVecs: real MV primary (zero stays zero), optical flow only when real MV is absent; DLSSG MvecScale=(1,1).");
+    }
+    else if (exp_fg_real_mv && g_evals == (g_fgx >= 4 ? 3u : 1u))
+    {
+        mgpu::diag::info("[MGPU][FG][EXPFG] DLSSG.MVecs = game real MV (PairFlow bypassed); DLSSG.Backbuffer = pass1 every-frame NR output.");
     }
     set.frame = game_frame; set.gen_n = 0; set.handed = false; set.phase = 0.0f;
     set.elapsed = mv_el > 0.0f ? mv_el : 1.0f;
@@ -799,6 +1018,7 @@ bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
                 {
                     r = evaluate(cl, set, set.gen[mfi - 1u], eval_mvec, depth, mv_el, reset, fid, 3u, mfi, pair_flow);
                     ++g_evals;
+                    if (r == NVSDK_NGX_Result_Success) opaque_force(cl, g_k, mfi - 1u);
                     if (r != NVSDK_NGX_Result_Success)
                     {
                         if (mfi == 1u)
@@ -836,7 +1056,7 @@ bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
         if (g_fgx < 4 || g_fgx_refused)
         {
         unsigned mfc = 1u, mfi = 1u;
-        if (g_phase_req != 0 && !reset && !g_phase_refused)
+        if (g_fgx >= 4 && !g_fgx_refused && g_phase_req != 0 && !reset && !g_phase_refused)
         {
             const unsigned want = g_phase_req == 67 ? 2u : 3u;
             if (g_mfc_max != 0u && want > g_mfc_max)
@@ -858,6 +1078,7 @@ bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
             mgpu::diag::info("[MGPU][FG] entering EvaluateFeature with official GPU1-local MV/depth");
         const NVSDK_NGX_Result r = evaluate(cl, set, set.gen[0], eval_mvec, depth, mv_el, reset, fid, mfc, mfi, pair_flow);
         ++g_evals;
+        if (r == NVSDK_NGX_Result_Success) opaque_force(cl, g_k, 0u);
         if (r != NVSDK_NGX_Result_Success && mfi != 1u)
         {
             g_phase_refused = true;
@@ -879,6 +1100,10 @@ bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
         else
         {
             g_last_eval_fid = fid; g_need_reset = false;
+            // Fresh-only cadence: every accepted fresh NR frame is allowed to
+            // produce its fake frame from the latest fresh pair; do not suppress
+            // generation on cadence2/every-2-frame just because a reuse frame
+            // sat between the fresh inputs.
             if (!reset)
             {
                 set.gen_n = 1; ++g_made;
@@ -894,6 +1119,9 @@ bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final,
     g_k = (g_k + 1u) % SETS;
     return true;
 }
+
+void set_every1(bool on) { g_every1.store(on, std::memory_order_relaxed); }
+void set_late_drop(bool on) { g_late_drop.store(on, std::memory_order_relaxed); }
 
 bool handoff(float r, float g, float b)
 {
@@ -931,14 +1159,30 @@ bool handoff(float r, float g, float b)
         std::unique_lock<std::mutex> lk(g_mx);
         g_stop = false;
         if (g_thread == nullptr) g_thread = new std::thread(thread_main);
-        if (g_has_job)
+        // Every-1: Prism 2.4 newest-wins. Never block the game's present thread
+        // behind the FG worker; a full FIFO here backpressures every few frames
+        // and is felt as a periodic stutter (absent in every-2, which hands off
+        // far fewer pairs). Drop any older pending pair and queue the new one.
+        if (g_every1.load(std::memory_order_relaxed))
         {
-            // 0.6.0 newest-wins: return the old queued set, count one dropped
-            // pair, and replace it. Never disable the whole generator here.
-            g_job.set->busy.store(false, std::memory_order_release);
-            g_dropped.fetch_add(1, std::memory_order_relaxed);
+            while (g_qcount > 0)
+            {
+                job_t &old = g_jobs[g_qhead];
+                old.set->busy.store(false, std::memory_order_release);
+                g_dropped.fetch_add(1, std::memory_order_relaxed);
+                g_qhead = (g_qhead + 1u) % JOBQ;
+                --g_qcount;
+            }
         }
-        g_job = job; g_has_job = true;
+        else
+        {
+            // every-2 keeps the fork's FIFO backpressure path unchanged.
+            g_room.wait(lk, [] { return g_qcount < JOBQ || g_thread_failed.load(std::memory_order_acquire); });
+            if (g_thread_failed.load(std::memory_order_acquire)) return true;
+        }
+        g_jobs[g_qtail] = job;
+        g_qtail = (g_qtail + 1u) % JOBQ;
+        ++g_qcount;
     }
     g_cv.notify_one();
     const unsigned long long n = g_handoffs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -949,11 +1193,11 @@ bool handoff(float r, float g, float b)
         char line[760];
         snprintf(line, sizeof(line), "[MGPU][FG] handoffs=%llu generated=%llu presented-gen=%llu presented-real=%llu "
             "dropped=%llu real-fallbacks=%llu invalid-input=%llu busy=%llu errors=%llu pace=%d phase=%d dynamic-real=%llu "
-            "pair-pairs=%llu pair-history-fallback=%llu half-ms=%.2f; GPU1 imports=%llu",
+            "pair-pairs=%llu pair-history-fallback=%llu late-skips=%llu half-ms=%.2f; GPU1 imports=%llu opaque-forced=%llu",
             n, g_made, g_pres_gen.load(), g_pres_real.load(), g_dropped.load(), g_fallbacks, g_nomv, g_busy_skips,
             g_errors, g_pace_mode, g_phase_refused ? 0 : g_phase_req, g_dgate_real_only,
-            pair_n, pair_fallback, g_half_n ? g_half_sum / g_half_n : 0.0,
-            (unsigned long long)native_gpu1::imported_frames());
+            pair_n, pair_fallback, g_late_skips.load(), g_half_n ? g_half_sum / g_half_n : 0.0,
+            (unsigned long long)native_gpu1::imported_frames(), g_opaque_dispatches);
         mgpu::diag::info(line);
     }
     return true;
@@ -972,7 +1216,7 @@ void stop()
         if (g_thread->joinable()) g_thread->join();
         delete g_thread; g_thread = nullptr;
     }
-    { std::lock_guard<std::mutex> lk(g_mx); g_has_job = false; }
+    { std::lock_guard<std::mutex> lk(g_mx); g_qhead = g_qtail = g_qcount = 0; }
 }
 
 void release()
@@ -1011,6 +1255,7 @@ void release()
     // presentation and neural queues have drained, before freeing those sets.
     mgpu::fgpair::release();
     free_sets();
+    opaque_release();
     native_gpu1::reset(g_i.nqueue, true);
     if (g_eval_fence != nullptr) { g_eval_fence->Release(); g_eval_fence = nullptr; }
     if (g_timer != nullptr) { CloseHandle(g_timer); g_timer = nullptr; }

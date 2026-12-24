@@ -1,8 +1,10 @@
 // Bidirectional two-sided NR frame reuse: direct D3D12/HLSL port of
-// mochizuki0323/DLSSNR-AMD's SHIPPED DEFAULT schedule
-// (windows/src/pe/nr_frame_reuse_d3d12.cpp two_sided=true, delay=false unsplit;
-//  context.comp, compose.comp modes 4/7/6/2/3, display.comp).
-// D3D12 resources/Host wiring adapted to our GPU1 bridge.
+// mochizuki0323/DLSSNR-AMD's two-sided schedule.
+// STRICT PERIOD 2, split-style +2 display delay: capture every second frame;
+// each middle frame is rebuilt from BOTH adjacent anchor edits (compose modes
+// 4/7/6/2/3 + display.comp); anchor and rebuilt frames are shown two recordings
+// later. The NGX network itself is monolithic here (pass-level split unavailable
+// through EvaluateFeature), so the anchor tick still runs the whole network.
 
 #include "prism_bidi.hpp"
 #include <d3dcompiler.h>
@@ -44,17 +46,26 @@ ID3D12Resource *g_shown=nullptr;        // RGBA16F rebuilt odd picture (current+
 ID3D12Resource *g_rendered=nullptr;     // RGBA16F network answer of current capture
 ID3D12Resource *g_held=nullptr;         // RGBA16F filtered full answer, shown next frame
 ID3D12Resource *g_dispHist[2]={};       // RGBA16F display filter history
+ID3D12Resource *g_prevInput=nullptr;    // RGBA16F copy of the previous DISPLAYED input (display.comp InputPrev)
 ID3D12Resource *g_out=nullptr;          // frame format output
 
-// schedule state
+// schedule state: strict period-2 bidirectional, split-style +2 frame display delay.
+// Anchor captures happen on one tick, the middle frame is rebuilt on the next
+// capture tick from BOTH anchors, and both results are displayed two recordings
+// after the content frame they belong to:
+//   capture 2k : show anchor 2k-2, rebuild middle 2k-1 (held for next tick)
+//   compose 2k+1: show rebuilt middle 2k-1, store intermediate 2k+1
 unsigned g_serial=0;
 bool g_valid=false;
 unsigned g_latest=0;
 bool g_pending=false, g_pendValid=false;
 unsigned g_pendSlot=0;
-bool g_heldValid=false;
+bool g_midReady=false;
+unsigned g_midMotionSlot=0;
+bool g_anchorPending=false, g_anchorPendingValid=false;
+unsigned g_anchorPendingBank=0, g_anchorPendingMotion=0;
 bool g_dispValid=false;
-unsigned g_dispBank=0, g_dispPrev=0;
+unsigned g_dispBank=0;
 unsigned g_setCounter=0;
 
 struct Track { ID3D12Resource *r; D3D12_RESOURCE_STATES st; };
@@ -735,7 +746,7 @@ bool compile_pso(unsigned pass,ID3D12PipelineState **out){
 }
 void release_all(){
   g_active.store(false);
-  rel(g_out); rel(g_held); rel(g_rendered); rel(g_shown);
+  rel(g_out); rel(g_held); rel(g_rendered); rel(g_shown); rel(g_prevInput);
   rel(g_side1); rel(g_sideMatch1); rel(g_sideMerged);
   rel(g_pick); rel(g_depthCur); rel(g_depthFull); rel(g_pendDepth); rel(g_current);
   rel(g_contextTile);
@@ -743,13 +754,15 @@ void release_all(){
   for(int i=0;i<3;++i){ rel(g_context[i]); rel(g_motion[i]); }
   for(int i=0;i<12;++i) rel(g_pso[i]);
   rel(g_heap); rel(g_rs);
-  g_out=g_held=g_rendered=g_shown=g_side1=g_sideMatch1=g_sideMerged=g_pick=g_depthCur=g_depthFull=g_pendDepth=g_current=g_contextTile=nullptr;
+  g_out=g_held=g_rendered=g_shown=g_prevInput=g_side1=g_sideMatch1=g_sideMerged=g_pick=g_depthCur=g_depthFull=g_pendDepth=g_current=g_contextTile=nullptr;
   memset(g_anchor,0,sizeof g_anchor); memset(g_edit,0,sizeof g_edit); memset(g_anchorDepth,0,sizeof g_anchorDepth);
   memset(g_context,0,sizeof g_context); memset(g_motion,0,sizeof g_motion); memset(g_dispHist,0,sizeof g_dispHist);
   memset(g_pso,0,sizeof g_pso);
   g_dev=nullptr; g_heap=nullptr; g_rs=nullptr; g_trackN=0; g_setCounter=0;
   g_serial=0; g_valid=false; g_latest=0; g_pending=false; g_pendValid=false; g_pendSlot=0;
-  g_heldValid=false; g_dispValid=false; g_dispBank=0; g_dispPrev=0;
+  g_midReady=false; g_midMotionSlot=0; g_anchorPending=false; g_anchorPendingValid=false;
+  g_anchorPendingBank=0; g_anchorPendingMotion=0;
+  g_dispValid=false; g_dispBank=0;
 }
 bool build_objects(){
   D3D12_DESCRIPTOR_RANGE ranges[2]={};
@@ -777,6 +790,7 @@ bool build_objects(){
   ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_held));
   ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_rendered));
   ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_shown));
+  ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_prevInput));
   ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_current));
   ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R16G16B16A16_FLOAT,&g_side1));
   ok = ok && SUCCEEDED(make_tex(g_w,g_h,DXGI_FORMAT_R32_FLOAT,&g_sideMatch1));
@@ -846,24 +860,39 @@ void pass_context(ID3D12GraphicsCommandList *cl,consts_t c,unsigned set,ID3D12Re
   uav_own(cl,set,0,ctx,DXGI_FORMAT_R8_UNORM);
   dispatch16(cl,3,c,set,g_w,g_h); uav_b(cl,ctx);
 }
-void pass_display(ID3D12GraphicsCommandList *cl,consts_t c,unsigned set,unsigned inputIndex,
+void pass_out_copy(ID3D12GraphicsCommandList *cl,consts_t c,unsigned set,
+                   ID3D12Resource *src,DXGI_FORMAT srcFmt,ID3D12Resource *out,DXGI_FORMAT outFmt){
+  c.w=g_w; c.h=g_h;
+  srv_own(cl,set,0,src,srcFmt);
+  uav_own(cl,set,0,out,outFmt);
+  dispatch16(cl,11,c,set,g_w,g_h); uav_b(cl,out);
+}
+void pass_display(ID3D12GraphicsCommandList *cl,consts_t c,unsigned set,
+                  ID3D12Resource *input,DXGI_FORMAT inputFmt,
                   ID3D12Resource *nrIn,DXGI_FORMAT nrFmt,ID3D12Resource *mot,ID3D12Resource *dep,
                   ID3D12Resource *out,DXGI_FORMAT outFmt){
-  ID3D12Resource *inputs[3]={g_anchor[0],g_anchor[1],g_current};
   c.w=g_w; c.h=g_h; c.mw=g_mw; c.mh=g_mh; c.dw=g_w; c.dh=g_h;
   c.disp_valid=g_dispValid?1u:0u;
   c.codes=(g_fmt==DXGI_FORMAT_R10G10B10A2_UNORM)?1023u:255u;
-  srv_own(cl,set,0,inputs[inputIndex],DXGI_FORMAT_R16G16B16A16_FLOAT);
+  // display.comp: Input=t0, Nr=t1, Motion=t2, Depth=t3, HistPrev=t4,
+  // InputPrev=t5, HistCur=u1, Output=u0. InputPrev is a copy of the previous
+  // DISPLAYED frame's Input, not whatever happens to be in g_current now.
+  srv_own(cl,set,0,input,inputFmt);
   srv_own(cl,set,1,nrIn,nrFmt);
   srv_own(cl,set,2,mot,DXGI_FORMAT_R32G32_FLOAT);
   srv_own(cl,set,3,dep,DXGI_FORMAT_R32_FLOAT);
   srv_own(cl,set,4,g_dispHist[g_dispBank^1u],DXGI_FORMAT_R16G16B16A16_FLOAT);
-  srv_own(cl,set,5,inputs[g_dispPrev],DXGI_FORMAT_R16G16B16A16_FLOAT);
+  srv_own(cl,set,5,g_prevInput,DXGI_FORMAT_R16G16B16A16_FLOAT);
   uav_own(cl,set,0,out,outFmt);
   uav_own(cl,set,1,g_dispHist[g_dispBank],DXGI_FORMAT_R16G16B16A16_FLOAT);
   dispatch16(cl,10,c,set,g_w,g_h);
   uav_b(cl,out); uav_b(cl,g_dispHist[g_dispBank]);
-  g_dispBank^=1u; g_dispPrev=inputIndex; g_dispValid=true;
+  // Keep this displayed frame's Input for the next display filter (t5).
+  const unsigned set2=next_set();
+  srv_own(cl,set2,0,input,inputFmt);
+  uav_own(cl,set2,0,g_prevInput,DXGI_FORMAT_R16G16B16A16_FLOAT);
+  dispatch16(cl,11,c,set2,g_w,g_h); uav_b(cl,g_prevInput);
+  g_dispBank^=1u; g_dispValid=true;
 }
 
 bool run_capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *neural,
@@ -878,12 +907,34 @@ bool run_capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resour
   const bool had=g_valid;
   consts_t c{}; c.w=g_w; c.h=g_h; c.mw=g_mw; c.mh=g_mh; c.mvx=msx; c.mvy=msy;
   c.depth_inv=depth_inv?1u:0u; c.valid=1u; c.ctx_on=1u;
+  // 1) Show the anchor captured on the PREVIOUS capture tick. Under the
+  // split-style +2 display schedule run_capture never shows its own new anchor.
+  bool baseCopied=false;
+  if(had && g_anchorPending){
+    const unsigned pb=g_anchorPendingBank;
+    if(g_anchorPendingValid){
+      pass_display(cl,c,next_set(),g_anchor[pb],DXGI_FORMAT_R16G16B16A16_FLOAT,
+                   g_rendered,DXGI_FORMAT_R16G16B16A16_FLOAT,
+                   g_motion[g_anchorPendingMotion],g_anchorDepth[pb],g_out,g_fmt);
+    }else{
+      pass_out_copy(cl,c,next_set(),g_rendered,DXGI_FORMAT_R16G16B16A16_FLOAT,g_out,g_fmt);
+    }
+  }else{
+    // First capture: pass the current game colour through without touching
+    // display history; warm-up only, the first anchor appears next tick.
+    pass_color(cl,c,next_set(),base,g_fmt,g_anchor[bank]);
+    pass_out_copy(cl,c,next_set(),g_anchor[bank],DXGI_FORMAT_R16G16B16A16_FLOAT,g_out,g_fmt);
+    baseCopied=true;
+  }
+  // 2) Capture this tick's anchor: network answer, base colour, depth/context,
+  // edit = neural - base. Keep the raw neural answer in g_rendered; it is
+  // display-filtered one capture tick later.
   // network answer -> own RGBA16F (neural is UAV on entry, restored)
   tr(cl,neural,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   pass_color(cl,c,next_set(),neural,g_fmt,g_rendered);
   tr(cl,neural,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   // base -> anchor[bank]
-  pass_color(cl,c,next_set(),base,g_fmt,g_anchor[bank]);
+  if(!baseCopied) pass_color(cl,c,next_set(),base,g_fmt,g_anchor[bank]);
   // motion -> motion[now]
   if(motion_ok) pass_motion(cl,c,next_set(),motion,md.Format,(unsigned)md.Width,(unsigned)md.Height,g_motion[now]);
   // depth -> depthCur, anchorDepth[bank]
@@ -907,6 +958,7 @@ bool run_capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resour
     dispatch16(cl,4,c,set,g_w,g_h); uav_b(cl,g_edit[bank]);
   }
   bool rebuilt=false;
+  g_midReady=false;
   const unsigned pendSlot=now;
   const unsigned freeSlot=(now+1u)%3u;
   if(had && g_pending && g_pendValid && motion_ok && depth_ok && g_pendSlot==(now+2u)%3u){
@@ -986,28 +1038,28 @@ bool run_capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resour
       uav_own(cl,set,0,g_shown,DXGI_FORMAT_R16G16B16A16_FLOAT);
       dispatch16(cl,9,c,set,g_w,g_h); uav_b(cl,g_shown);
     }
-    // display.comp on rebuilt odd frame -> g_out
-    pass_display(cl,c,next_set(),2u,g_shown,DXGI_FORMAT_R16G16B16A16_FLOAT,g_motion[g_pendSlot],g_pendDepth,g_out,g_fmt);
-    ensure_state(cl,g_out,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    // Hold the rebuilt middle frame for the compose tick, where it is
+    // display-filtered and shown in chronological order. It must NOT touch the
+    // display history here, and it must NOT overwrite g_out (this tick shows
+    // the previous anchor).
+    g_midReady=true;
+    g_midMotionSlot=g_pendSlot;
     rebuilt=true;
   }
-  // filter the full answer of this capture -> g_held (shown at the next recording)
-  if(depth_ok && motion_ok)
-    pass_display(cl,c,next_set(),bank,g_rendered,DXGI_FORMAT_R16G16B16A16_FLOAT,g_motion[now],g_depthCur,g_held,DXGI_FORMAT_R16G16B16A16_FLOAT);
-  g_heldValid = depth_ok && motion_ok;
-  if(!rebuilt){
-    if(g_heldValid){
-      consts_t cc=c; cc.w=g_w; cc.h=g_h;
-      unsigned set=next_set();
-      srv_own(cl,set,0,g_held,DXGI_FORMAT_R16G16B16A16_FLOAT);
-      uav_own(cl,set,0,g_out,g_fmt);
-      dispatch16(cl,11,cc,set,g_w,g_h); uav_b(cl,g_out);
-      ensure_state(cl,g_out,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      rebuilt=true;
-    }
-  }
+  // Remember this anchor for the next capture tick. Its raw answer is still in
+  // g_rendered and its base/depth/motion stay in anchor[bank]/anchorDepth[bank]/
+  // g_motion[now] until then (compose writes a different ring slot).
+  g_anchorPending=true;
+  g_anchorPendingBank=bank;
+  g_anchorPendingMotion=now;
+  g_anchorPendingValid=depth_ok && motion_ok;
   g_latest=bank; g_valid=true; g_pending=false; g_pendValid=false;
-  return rebuilt;
+  // Bridge contract: stream_present_source() treats nr_final as resting in
+  // UNORDERED_ACCESS and transitions UAV -> COPY_SOURCE in its own command list.
+  // Leaving g_out in NON_PIXEL_SRV here makes that barrier name a stale state
+  // (DXGI_ERROR_INVALID_CALL), so keep it in UAV.
+  ensure_state(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  return true;
 }
 
 bool run_compose(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *motion,
@@ -1019,24 +1071,34 @@ bool run_compose(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resour
   const unsigned now=g_serial%3u;
   consts_t c{}; c.w=g_w; c.h=g_h; c.mw=g_mw; c.mh=g_mh; c.mvx=msx; c.mvy=msy;
   c.depth_inv=depth_inv?1u:0u; c.valid=g_valid?1u:0u; c.ctx_on=1u;
-  // kept odd frame colour -> g_current
-  pass_color(cl,c,next_set(),base,g_fmt,g_current);
+  bool storedCurrent=false;
+  // 1) Show the middle frame rebuilt on the previous capture tick. It is
+  // display-filtered HERE, in display order, while g_current still holds that
+  // middle frame's colour (before the current compose frame overwrites it).
+  if(g_midReady){
+    pass_display(cl,c,next_set(),g_current,DXGI_FORMAT_R16G16B16A16_FLOAT,
+                 g_shown,DXGI_FORMAT_R16G16B16A16_FLOAT,
+                 g_motion[g_midMotionSlot],g_depthFull,g_out,g_fmt);
+    g_midReady=false;
+  }else{
+    // Warm-up / missing middle: pass the current game colour through. Also
+    // keep g_current for the next rebuild.
+    pass_color(cl,c,next_set(),base,g_fmt,g_current);
+    storedCurrent=true;
+    pass_out_copy(cl,c,next_set(),g_current,DXGI_FORMAT_R16G16B16A16_FLOAT,g_out,g_fmt);
+  }
+  // 2) Store this intermediate (non-NR) frame for the next capture tick to
+  // rebuild from its two anchors.
+  if(!storedCurrent) pass_color(cl,c,next_set(),base,g_fmt,g_current);
   if(motion_ok) pass_motion(cl,c,next_set(),motion,md.Format,(unsigned)md.Width,(unsigned)md.Height,g_motion[now]);
   if(depth_ok){
     pass_depth(cl,c,next_set(),depth,dd.Format,(unsigned)dd.Width,(unsigned)dd.Height,g_pendDepth,depth_inv);
     pass_context(cl,c,next_set(),g_pendDepth,g_context[0]);
   }
   g_pendSlot=now; g_pending=true; g_pendValid=motion_ok && depth_ok;
-  if(g_heldValid){
-    consts_t cc=c;
-    unsigned set=next_set();
-    srv_own(cl,set,0,g_held,DXGI_FORMAT_R16G16B16A16_FLOAT);
-    uav_own(cl,set,0,g_out,g_fmt);
-    dispatch16(cl,11,cc,set,g_w,g_h); uav_b(cl,g_out);
-    ensure_state(cl,g_out,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    return true;
-  }
-  return false;
+  // Same bridge contract as run_capture: return g_out resting in UAV.
+  ensure_state(cl,g_out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  return true;
 }
 
 } // namespace
@@ -1051,7 +1113,7 @@ bool arm(ID3D12Device *dev,unsigned width,unsigned height,DXGI_FORMAT fmt){
   if(!build_objects()){ release_all(); return false; }
   g_active.store(true,std::memory_order_release);
   char l[260]; snprintf(l,sizeof l,
-    "[MGPU][BIDI] ARMED %ux%u fmt=%u: DLSSNR-AMD bidirectional two-sided frame reuse (context.comp + compose modes 4/7/6/2/3 + display.comp; period 2, delay=false unsplit, delay-filter on).",
+    "[MGPU][BIDI] ARMED %ux%u fmt=%u: DLSSNR-AMD bidirectional two-sided frame reuse (context + compose 4/7/6/2/3 + display; STRICT period 2, split-style +2 display delay; NGX network unsplit).",
     width,height,(unsigned)fmt);
   mgpu::diag::info(l);
   return true;
@@ -1067,8 +1129,8 @@ ID3D12Resource *capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D1
   static unsigned long long ncap=0; ++ncap;
   if(ncap==1ull || ncap%300ull==0ull){
     char l[300]; snprintf(l,sizeof l,
-      "[MGPU][BIDI][LIVE] captures=%llu valid=%d pending=%d held=%d disp=%d; two-sided context+compose+display.",
-      ncap,(int)g_valid,(int)g_pending,(int)g_heldValid,(int)g_dispValid);
+      "[MGPU][BIDI][LIVE] captures=%llu valid=%d pending=%d mid=%d disp=%d; two-sided context+compose+display, period=2, +2 delay.",
+      ncap,(int)g_valid,(int)g_pending,(int)g_midReady,(int)g_dispValid);
     mgpu::diag::info(l);
   }
   return g_out;
@@ -1087,9 +1149,28 @@ void prepare_output_uav(ID3D12GraphicsCommandList *cl){
 }
 void invalidate(){
   g_valid=false; g_latest=0; g_pending=false; g_pendValid=false; g_pendSlot=0;
-  g_heldValid=false; g_dispValid=false; g_dispBank=0; g_dispPrev=0; g_serial=0;
+  g_midReady=false; g_midMotionSlot=0;
+  g_anchorPending=false; g_anchorPendingValid=false;
+  g_anchorPendingBank=0; g_anchorPendingMotion=0;
+  g_dispValid=false; g_dispBank=0; g_serial=0;
 }
 void release(){ release_all(); }
+void configure(float,float){}
+// Compatibility overloads for the newer Pinochio context, which passes a
+// frame id. The Silver bidi core is period-2/id-based internally; normal
+// every2 Pinochio uses mgpu::reuse2, so the extra id is not needed here.
+ID3D12Resource *capture(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *neural,
+                        ID3D12Resource *motion,float msx,float msy,ID3D12Resource *depth,bool depth_inv,
+                        unsigned long long frame_id){
+  (void)frame_id;
+  return capture(cl,base,neural,motion,msx,msy,depth,depth_inv);
+}
+ID3D12Resource *compose(ID3D12GraphicsCommandList *cl,ID3D12Resource *base,ID3D12Resource *motion,
+                        float msx,float msy,ID3D12Resource *depth,bool depth_inv,
+                        unsigned long long frame_id){
+  (void)frame_id;
+  return compose(cl,base,motion,msx,msy,depth,depth_inv);
+}
 
 }
 

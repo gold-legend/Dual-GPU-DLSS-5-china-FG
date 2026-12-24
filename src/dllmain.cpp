@@ -109,6 +109,7 @@
 
 #include "adapter.hpp"
 #include "diag.hpp"
+#include "engine_detect.hpp"   // read-only engine recognition on the real game chain
 #include "game_thread_diag.hpp" // ProducerDiag: game render/Present CPU stage timing
 #include "gpu1_context.hpp"
 #include "nr16.hpp"       // R219-2: the panel reads the 16-bit keys with nr16's reader
@@ -523,6 +524,11 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     // on the game's render thread or under s.cs (Requiem, C6 14:42:19-25:
     // our lines took 0.4-1.4 s each to write; DEFECT E).
     mgpu::lq::start();
+    // Engine recognition (read-only): only on the game's own swap chain, after
+    // the real HWND exists. UE5's throwaway probe devices never reach this
+    // callback; the bridge thread and our own chain are excluded as well.
+    if (swapchain != nullptr && !mgpu::strace::is_bridge_thread() && !mgpu::chain::own_call())
+        mgpu::engine::detect_once(reinterpret_cast<void *>(swapchain->get_hwnd()));
     // R313: StartupTrace / DcompSafeMode keys, read once here (the same place the
     // journal and the stall watch read theirs - never in DllMain). Key absent:
     // one ini read, then every trace point is one relaxed load.
@@ -1985,7 +1991,7 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
     if (mgpu::t119::frame_cap_present())
     {
         ImGui::SeparatorText("Frame pacing");
-        int frame_cap = mgpu::t119::frame_cap();
+        int frame_cap = mgpu::t119::frame_cap_manual();
         bool cap_on = frame_cap >= 20;
         if (ImGui::Checkbox("synchronized FPS cap", &cap_on))
         {

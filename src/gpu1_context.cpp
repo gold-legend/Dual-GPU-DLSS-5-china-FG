@@ -39,6 +39,7 @@
 
 #include "adapter.hpp"
 #include "diag.hpp"
+#include "engine_detect.hpp"   // Engine= in last_launch.ini
 // [OURS] NRS (2026-10-11): the two MIT compute shaders from the Cost-Scaler
 // project, used by the caller-side NR scaling path. Bytecode only - nothing is
 // compiled at build or run time. See build\bridge-nrscale\PLAN_nr_scale_in_bridge.md.
@@ -65,12 +66,14 @@
 #include "prism_finish.hpp" // PRISM-FINISH: prism-core 1.5.1 grade+guard on the last pass (own keys, Finish=1). Off unless set
 #include "prism_sync.hpp"  // PSYNC: synchronous same-frame reconstruction on GPU 1 (own keys, PrismSync=1)
 #include "prism_warp.hpp"   // PWARP: late neural edit on current game colour (own key, PrismWarp=1)
+#include "prism_bidi.hpp"   // BIDI: strict period-2 two-sided NR frame reuse (NRCadence=2)
 #include "prism_reuse.hpp"  // NR frame reuse for NRCadence=3: current colour + warped last NR edit
 #include "prism_x1_multi.hpp" // PX1: independent current-frame reconstruction/history for each NR pass
 #include "prism_ensemble.hpp" // Three same-original NR passes + current-frame robust composite
 #include "temporal_stab.hpp"  // Golden Prism 1.1 same-size colour/history stabiliser
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "fg_gpu1.hpp"
+#include "fg_pair_flow.hpp"   // PairFlow optical flow: shared validated MV source for DLSS FG / XeSS FG
 #include "fg_xess.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
 #include "fg_map.hpp"     // D2.0 NR step one: read-only frame-gen vector map. Off unless NRFrameFilter=1 (one load per site)
 #include "b1_contract.hpp" // B1: strict same-frame + same-generation NR acceptance
@@ -1035,6 +1038,12 @@ void *dcomp_game_hwnd()
 // allocator, command list, fence, fence event. The factory is local -
 // CreateSwapChainForHwnd and MakeWindowAssociation are the only things
 // that need it, and the swapchain holds its own reference to it.
+static std::atomic<unsigned> g_present_vsync{1u};
+// Creation flags of the live bridge swapchain. DXGI requires ResizeBuffers to
+// repeat immutable flags, and Present(0) only tears (instead of parking the
+// flip queue behind DWM) when ALLOW_TEARING was set at creation.
+static std::atomic<unsigned> g_swap_create_flags{0u};
+
 bool create_present_chain(HWND hwnd)
 {
     auto &S = st();
@@ -1562,14 +1571,41 @@ bool create_present_chain(HWND hwnd)
 
         if (!want_dcomp)
         {
+        g_swap_create_flags.store(0u, std::memory_order_relaxed);
         // T1.18 R300j (BetterConsoleGuard=1 only). Say it before it happens: if this is the last line of a
         // log and BetterConsole is resident, the abort is the known one.
         if (mgpu::t119::better_console_guard() && GetModuleHandleW(L"BetterConsole.dll") != nullptr)
             mgpu::diag::warn("[MGPU][R300j] entering CreateSwapChainForHwnd WITH BetterConsole.dll "
                              "resident. IF THIS IS THE LAST LINE, IT ABORTED INSIDE BetterConsole "
                              "(stack: ReShade dxgi -> sl.interposer -> BetterConsole -> abort).");
-        swapchain_hr = factory->CreateSwapChainForHwnd(
-            static_cast<IUnknown *>(queue), hwnd, &scd, nullptr, nullptr, &sc1);
+        // 2RadeonNR / XeFG secondary-GPU pattern: create the present chain with
+        // ALLOW_TEARING when the factory/display accepts it, so Present(0) does
+        // not park the flip queue behind DWM. Fall back to flags=0 untouched.
+        const UINT tear_flags[2] = { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, 0u };
+        for (int tf = 0; tf < 2; ++tf)
+        {
+            scd.Flags = tear_flags[tf];
+            sc1 = nullptr;
+            swapchain_hr = factory->CreateSwapChainForHwnd(
+                static_cast<IUnknown *>(queue), hwnd, &scd, nullptr, nullptr, &sc1);
+            if (SUCCEEDED(swapchain_hr))
+            {
+                g_swap_create_flags.store(tear_flags[tf], std::memory_order_relaxed);
+                {
+                    char tl[160];
+                    snprintf(tl, sizeof tl,
+                             "[MGPU][XESS] bridge swapchain created: flags=0x%X (ALLOW_TEARING=%d) buffers=%u vsync=%u",
+                             tear_flags[tf], (tear_flags[tf] & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? 1 : 0,
+                             bb_count, g_present_vsync.load(std::memory_order_relaxed));
+                    mgpu::diag::info(tl);
+                }
+                if (mgpu::strace::on() && tf == 1)
+                    mgpu::strace::ev(mgpu::strace::R_BT, "CreateSwapChainForHwnd", "tearing rejected, retried flags=0", (unsigned)swapchain_hr);
+                break;
+            }
+            if (tf == 0)
+                mgpu::diag::info("[MGPU][XESS] ALLOW_TEARING swapchain rejected; retrying without tearing flag");
+        }
         if (mgpu::strace::on()) { mgpu::strace::note_chain_kind(false); mgpu::strace::ev(mgpu::strace::R_BT, "CreateSwapChainForHwnd", "bridge window", (unsigned)swapchain_hr); }
         if (FAILED(swapchain_hr))
             return fail("CreateSwapChainForHwnd", swapchain_hr);
@@ -1779,8 +1815,6 @@ bool create_present_chain(HWND hwnd)
 // An atomic rather than a field on either state struct, because the present
 // path must not take the stream lock - the lock order in this file is one of
 // the two things that can reach the game.
-static std::atomic<unsigned> g_present_vsync{1u};
-
 // R142. The GAME runtime's depth-tap state, pushed in from dllmain. See the
 // header. Relaxed on both ends: it is read once per present to pick an idle
 // screen, and a frame of staleness on a condition that lasts for the whole
@@ -2539,9 +2573,12 @@ bool present_frame(float r, float g, float b)
     mgpu::poverlay::on_present((void *)queue, (void *)sc);
 
     const UINT pi_interval = (g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
+    const UINT pi_flags = (pi_interval == 0u &&
+                           (g_swap_create_flags.load(std::memory_order_relaxed) & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u)
+                              ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     const double r313_p0 = mgpu::strace::now_ms();   // R313: 0.0 when off
     mgpu::xess::before_present();
-    hr = sc->Present(pi_interval, 0);
+    hr = sc->Present(pi_interval, pi_flags);
     mgpu::xess::after_present(hr);
     if (mgpu::strace::on()) mgpu::strace::note_bridge_present((unsigned)hr, mgpu::strace::now_ms() - r313_p0);   // R313
     if (FAILED(hr))
@@ -9215,6 +9252,8 @@ namespace
         unsigned long long max_frames = 600;
 
         bool requested = false, tried = false, armed = false;
+        bool reuse_armed = false;   // NRREUSE is armed lazily only when cadence>=2
+        unsigned reuse_fmt = 0u;
         bool finished = false, summarised = false;
         bool said_other = false, said_overrun = false;
 
@@ -9315,6 +9354,11 @@ namespace
         // Process-local memory, written and read under s.cs, so it needs none
         // of the seal's cross-adapter machinery.
         unsigned long long slot_game_frame[RING] = {};
+        // QPC of the game's seal submit, stamped on the game's render thread.
+        // XeSS-FG's frameRenderTime must be fed this true source cadence, not
+        // the GPU1 consume/present loop cadence (which includes XeLL/Present
+        // waits and would self-lock XeSS pacing to ~40fps).
+        unsigned long long slot_qpc_submit[RING] = {};
 
         static const unsigned long long FAULT_LOG_CAP = 20;
         unsigned long long logged_stale = 0, logged_reord = 0, logged_drop = 0;
@@ -9620,6 +9664,17 @@ namespace
         ID3D12Fence *nf = nullptr;
         HANDLE nev = nullptr;
         UINT64 nf_value = 0;
+        // R510: deferred completion. A submitted frame returns to the worker
+        // without blocking, so Present recording runs on the CPU while GPU 1
+        // is still executing the list. The next stream_poll() waits the fence,
+        // runs seal_consume and closes the perf job before touching s.na.
+        bool nf_deferred = false;
+        bool nf_def_run = false;
+        bool nf_def_cq = false;
+        bool nf_def_job = false;
+        unsigned nf_def_slot = 0;
+        unsigned nf_def_ii = 0;
+        unsigned long long nf_def_f = 0;
         // B1 GPU0 private producer: the game queue publishes ninput, the
         // private queue publishes the shared produced fence after NR + copy.
         ID3D12Fence *ninput = nullptr;
@@ -10080,6 +10135,19 @@ namespace
         // control rather than the default: the pace of the consumer with and
         // without NR is the comparison that answers whether it keeps up.
         bool neural = true;
+        bool exp_fg = false;   // ExperimentalFG switch (mgpu.ini ExperimentalFG=1)
+        bool exp_fg_pong_valid = false;   // tex_pong holds a pass2 capture usable as overlay base
+        // [OURS] AsyncNR=1: 033-style non-blocking present. NR publishes each finished
+        // result into a ping-pong snapshot; the presenter reads the last COMPLETED
+        // snapshot, so it never waits for the in-flight NR job (one frame delayed).
+        bool async_nr = false;
+        ID3D12Resource *tex_async[2] = {};   // published NR snapshots (COMMON resting state)
+        unsigned async_pub_next = 0u;
+        unsigned async_pending_slot = 0u;
+        bool async_pending_valid = false;
+        unsigned async_show_slot = 0u;
+        bool async_show_valid = false;
+        unsigned long long async_pub_n = 0ull, async_show_n = 0ull;
         bool nr_tried = false, nr_ok = false;
         // ---- V43: THE RECOVERY LAUNCH ----
         //
@@ -10177,6 +10245,37 @@ namespace
         // Held frames keep nr_final on screen; they do not run another pass or rebuild NGX.
         unsigned nr_cadence = 1;
         unsigned nr_cadence_wait = 0;
+        // [OURS] Large-shake temporary cadence1: only when NRCadence=2 and Prism
+        // reuse is armed. nr_cadence_cfg keeps the ini/UI selection; nr_cadence
+        // is the effective scheduler value (cfg or 1 while the shake window is on).
+        unsigned nr_cadence_cfg = 1;
+        bool nr_c3_consumed = false;   // Cadence3Consumed=1: count consumed frames, not game-frame clock
+        unsigned nr_c4_phase = 0u;     // NRCadence=4 consumed-frame pattern: 3,4,3,4... (2 reuses, then 3 reuses)
+        bool nr_shake_enable = true;
+        bool nr_shake_c1 = false;
+        float nr_shake_enter = 6.0f;
+        float nr_shake_exit = 2.5f;
+        unsigned nr_shake_hold = 120u;
+        unsigned nr_shake_calm = 0u;
+        unsigned nr_shake_active_frames = 0u;
+        unsigned nr_shake_max_frames = 360u;
+        unsigned nr_shake_cooldown = 0u;
+        unsigned nr_shake_cooldown_frames = 60u;
+        // [OURS] 033-style fluctuation: while large shake is active, cadence
+        // alternates 1 / 2 with a fixed period instead of staying fully at 1.
+        // ShakePeriod=2 means every other active frame runs cadence1.
+        unsigned nr_shake_period = 2u;
+        unsigned nr_shake_duty = 1u;
+        unsigned nr_shake_phase = 0u;
+        float nr_shake_phase_f = 0.0f;
+        float nr_shake_speed = 1.0f;
+        float nr_shake_acc = 0.0f;
+        // [OURS] Game-frame aligned reuse cadence: seal frame number of the last
+        // full NR capture. The bridge only evaluates the newest arrived seal, so
+        // counting consumed frames let a skipped game frame stretch one cadence
+        // interval to 4-5 game frames (R87). Scheduling against f keeps full NR
+        // on a fixed game-frame grid (3 -> 3, occasionally 4 when f is skipped).
+        unsigned long long nr_last_eval_f = 0;
         bool nr_cadence_hold_said = false;
         // NRCadence=3: true once a full NR frame has captured an edit for reuse.
         bool nr_reuse_have_edit = false;
@@ -10320,6 +10419,22 @@ namespace
         float    nrs_stage_pscale[MAX_PASSES] = {};
         unsigned nrs_stage_pmask = 0u;
         LARGE_INTEGER nrs_stage_pt = {};
+        // Flow-estimated NR work resolution: optical-flow mean motion selects
+        // between a static high scale and a motion low scale with hysteresis.
+        bool     nrs_auto = false;
+        float    nrs_auto_low = 0.30f;
+        float    nrs_auto_high = 0.50f;
+        float    nrs_auto_move_px = 2.50f;
+        float    nrs_auto_still_px = 1.30f;
+        float    nrs_auto_enter_s = 0.35f;
+        float    nrs_auto_calm_s = 0.80f;
+        float    nrs_auto_dwell_s = 0.60f;
+        unsigned nrs_auto_state = 0u;          // 0 = high/static, 1 = low/motion
+        double   nrs_auto_move_acc = 0.0;
+        double   nrs_auto_calm_acc = 0.0;
+        LARGE_INTEGER nrs_auto_t0 = {};
+        LARGE_INTEGER nrs_auto_change = {};
+        unsigned long long nrs_auto_logs = 0ull;
         unsigned nrs_sw = 0u, nrs_sh = 0u;
         UINT  nrs_inc = 0u;
         ID3D12RootSignature *nrs_rs_down = nullptr;
@@ -10471,7 +10586,7 @@ namespace
         // and the split's left half must show THAT one, not whichever half the
         // copy queue is filling next.
         ID3D12Resource *tex_in_show = nullptr;
-        ID3D12Resource *tex_out = nullptr, *tex_pong = nullptr,
+        ID3D12Resource *tex_out = nullptr, *tex_pong = nullptr, *tex_expfg = nullptr,
                        *psync_out = nullptr,   // separate destination when both ping-pong textures are live
                        *nr_final = nullptr, *nr_read = nullptr;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT nr_fp{};   // the 64x4 liveness sample
@@ -10820,6 +10935,9 @@ namespace
         // ELIMINATED and the remaining answer is units or sign. If it is not
         // flat, there is a desync no counter has shown us.
         unsigned long long nr_last_eval_fi = 0;
+        // Multi-pass cadence: pass 1 runs every consumed frame while pass 2/3
+        // stays on the cadence 2 chain clock, so it needs its own elapsed anchor.
+        unsigned long long nr_p1_last_eval_fi = 0;
         // XeSS standalone (neural OFF) uses the same elapsed-frame rule, but
         // keeps its own anchor so toggling neural rendering does not make the
         // first XeSS frame use a stale neural gap as its motion-vector scale.
@@ -11219,6 +11337,15 @@ namespace
             return s.tex_in_show;
         }
         if (!s.nr_ok || s.profile) return nullptr;
+        // [OURS] AsyncNR: show the last COMPLETED snapshot, not the in-flight
+        // nr_final. The bridge thread never waits for this frame's NR job.
+        if (s.async_nr)
+        {
+            if (!s.async_show_valid || s.tex_async[s.async_show_slot] == nullptr)
+                return nullptr;
+            rest = D3D12_RESOURCE_STATE_COMMON;
+            return s.tex_async[s.async_show_slot];
+        }
         // P6.0: the LAST pass's output, not tex_out unconditionally. With
         // Passes=1 nr_final is tex_out and this is the P5 behaviour exactly.
         if (s.nr_final == nullptr) return nullptr;
@@ -12096,12 +12223,12 @@ bool ini_slurp(char *buf, size_t n)
         const char *k = ini_find(buf, "NRCadence");
         if (k == nullptr) return 1u;
         const long long v = atoll(k);
-        if (v == 2 || v == 3 || v == 4) return (unsigned)v;
+        if (v == 2 || v == 3 || v == 4 || v == 5) return (unsigned)v;
         if (v != 1)
         {
-            char l[240];
+            char l[260];
             snprintf(l, sizeof l,
-                     "[MGPU][NRCADENCE] mgpu.ini asked for NRCadence=%lld; valid values are 1, 2, 3 and 4. Using 1.", v);
+                     "[MGPU][NRCADENCE] mgpu.ini asked for NRCadence=%lld; valid values are 1, 2, 3, 4 and 5. Using 1.", v);
             mgpu::diag::warn(l);
         }
         return 1u;
@@ -12681,6 +12808,8 @@ namespace {
         mgpu::psync::release();     // PSYNC: before the stream textures and device
         mgpu::pwarp::release();     // PWARP: owned output/history, after the GPU drain
         mgpu::reuse::release();     // NRREUSE: owned output/history, after the GPU drain
+        s.reuse_armed = false;
+        mgpu::bidi::release();      // BIDI: strict period-2 two-sided reuse resources
         mgpu::prism_x1m::release_all(); // PX1: all per-pass history/coefficients after the drain
         mgpu::ensemble::release();      // three-pass snapshot/output, after the GPU drain
         mgpu::temporal_stab::release(); // Golden colour history, after the same GPU drain
@@ -12748,6 +12877,14 @@ namespace {
         s.mvec_dirty = true;
         s.mvec_in_read = false;
         if (s.tex_pong != nullptr) { s.tex_pong->Release(); s.tex_pong = nullptr; }
+        if (s.tex_expfg != nullptr) { s.tex_expfg->Release(); s.tex_expfg = nullptr; }
+        for (unsigned ai = 0; ai < 2u; ++ai)
+            if (s.tex_async[ai] != nullptr) { s.tex_async[ai]->Release(); s.tex_async[ai] = nullptr; }
+        s.async_pending_valid = false;
+        s.async_show_valid = false;
+        s.async_pub_next = 0u;
+        s.async_pub_n = 0ull;
+        s.async_show_n = 0ull;
         if (s.tex_out != nullptr) { s.tex_out->Release(); s.tex_out = nullptr; }
         s.tex_in_show = nullptr;   // borrowed; released with the pair below
         for (int ti = 1; ti >= 0; --ti)
@@ -14852,12 +14989,16 @@ namespace
     // five slots are rewritten each frame, which is legal and costs nothing.
     static void nrs_make_srv(ID3D12Device *dev, ID3D12Resource *res, D3D12_CPU_DESCRIPTOR_HANDLE h, DXGI_FORMAT fmt)
     {
-        if (dev == nullptr || res == nullptr) return;
+        if (dev == nullptr) return;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
         d.Format = fmt;
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Texture2D.MipLevels = 1;
+        // A null resource still writes a real null descriptor. Returning early
+        // left the previous frame's descriptor (or an uninitialised slot) in
+        // t3 after the resolve rejected depth, which can hand the driver a
+        // stale view while has_depth=0 says the shader will not read it.
         dev->CreateShaderResourceView(res, &d, h);
     }
 
@@ -15540,9 +15681,28 @@ namespace
                 mgpu::diag::warn(l);
                 continue;
             }
+            const bool was_scaled = (s.nrs_pass_mask & bit) != 0u;
+            const bool will_scaled = (scale < 0.999f || scale > 1.001f);
+            // A live native <-> NRS transition changes which resources and
+            // descriptors the running passes use. Flipping nrs_pass_mask in
+            // place leaves PX1/history and the driver's bound state built for
+            // the old path; on Stellar Blade this crashed in nvwgf2umx on the
+            // first loading-screen frame after dragging NRScale 1.00 -> 0.75.
+            // The value is already written to mgpu.ini; arm it on next launch.
+            if (was_scaled != will_scaled)
+            {
+                char lt[260];
+                snprintf(lt, sizeof lt,
+                         "[MGPU][R370] pass %u scale %.3f -> %.3f switches %s <-> %s live; "
+                         "deferred to next launch (requires an arm-time NRS build, not a runtime mask flip).",
+                         pass + 1u, (double)s.nrs_pscale[pass], (double)scale,
+                         was_scaled ? "NRS" : "native", will_scaled ? "NRS" : "native");
+                mgpu::diag::warn(lt);
+                continue;
+            }
             s.nrs_pscale[pass] = scale;
             s.nrs_pw[pass] = pw; s.nrs_ph[pass] = ph;
-            if (scale < 0.999f || scale > 1.001f) s.nrs_pass_mask |= bit; else s.nrs_pass_mask &= ~bit;
+            if (will_scaled) s.nrs_pass_mask |= bit; else s.nrs_pass_mask &= ~bit;
             if (s.local_nr)
             {
                 s.local_nr_ngx_reset_mask.fetch_or(bit, std::memory_order_release);
@@ -15559,6 +15719,121 @@ namespace
                      "Reset=1 on its next evaluate.", pass + 1u, (double)scale, pw, ph, s.nrs_pass_mask);
             mgpu::diag::info(l);
         }
+    }
+
+    // Flow-estimated NR work resolution. Uses the Prism shader's per-frame
+    // optical-flow mean |mv| (motion_shake_px) as the estimator: sustained
+    // motion drops the NR work extent to NRAutoMin, sustained stillness lifts
+    // it to NRAutoMax. Changes are rare by construction (hysteresis + dwell)
+    // because each extent change forces one NGX Reset on the pass.
+    static void nrs_auto_apply(stream_state &s, float scale, float motion_px, const char *why)
+    {
+        if (!s.nrs_on || !s.nrs_live) return;
+        if (scale < 0.05f) scale = 0.05f;
+        if (scale > s.nrs_cap_scale) scale = s.nrs_cap_scale;
+        const unsigned count = (s.passes < s.nr_built ? s.passes : s.nr_built);
+        const unsigned n = (count == 0u) ? 1u : count;
+        bool changed = false;
+        for (unsigned pass = 0; pass < n && pass < stream_state::MAX_PASSES; ++pass)
+        {
+            const auto pe = mgpu::b1::pass_extent(s.width, s.height, scale);
+            unsigned pw = pe.width, ph = pe.height;
+            if (s.nrs_sw != 0u && (pw > s.nrs_sw || ph > s.nrs_sh)) continue;
+            if (s.nrs_pw[pass] == pw && s.nrs_ph[pass] == ph) continue;
+            const unsigned bit = 1u << pass;
+            const bool was_scaled = (s.nrs_pass_mask & bit) != 0u;
+            const bool will_scaled = (scale < 0.999f || scale > 1.001f);
+            if (was_scaled != will_scaled) continue;   // R370: native <-> NRS needs a fresh arm
+            s.nrs_pscale[pass] = scale;
+            s.nrs_pw[pass] = pw; s.nrs_ph[pass] = ph;
+            if (pass == 0u) { s.nrs_w = pw; s.nrs_h = ph; }
+            if (will_scaled) s.nrs_pass_mask |= bit; else s.nrs_pass_mask &= ~bit;
+            s.nr_reset_mask |= bit;
+            if (pass < mgpu::prism_x1m::kMaxPasses) mgpu::prism_x1m::reset_history(pass);
+            changed = true;
+        }
+        if (changed)
+        {
+            const unsigned pw = s.nrs_pw[0] ? s.nrs_pw[0] : s.nrs_w;
+            const unsigned ph = s.nrs_ph[0] ? s.nrs_ph[0] : s.nrs_h;
+            char l[300];
+            snprintf(l, sizeof l,
+                     "[MGPU][NRAUTO] flow=%.3fpx -> work scale %.3f (%ux%u) %s; Reset=1 on next evaluate.",
+                     (double)motion_px, (double)scale, pw, ph, why);
+            mgpu::diag::info(l);
+        }
+    }
+
+    static void nrs_auto_tick(stream_state &s, float motion_px)
+    {
+        if (!s.nrs_on || !s.nrs_live || !s.nrs_auto) return;
+        if (s.nr_cadence_cfg == 1u) return;   // every-1 stays the pure 2.4 path: no reuse-side auto scale
+        if (!mgpu::reuse::active()) return;
+        LARGE_INTEGER now{}, fq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&fq);
+        if (fq.QuadPart <= 0) return;
+        double dt = 0.0;
+        if (s.nrs_auto_t0.QuadPart != 0)
+        {
+            dt = (double)(now.QuadPart - s.nrs_auto_t0.QuadPart) / (double)fq.QuadPart;
+            if (dt < 0.0) dt = 0.0;
+            if (dt > 0.25) dt = 0.25;
+        }
+        s.nrs_auto_t0 = now;
+        if (dt > 0.0)
+        {
+            if (motion_px >= s.nrs_auto_move_px)
+            {
+                s.nrs_auto_move_acc += dt;
+                s.nrs_auto_calm_acc = 0.0;
+            }
+            else if (motion_px <= s.nrs_auto_still_px)
+            {
+                s.nrs_auto_calm_acc += dt;
+                s.nrs_auto_move_acc = 0.0;
+            }
+            else
+            {
+                // Hysteresis band: decay both timers instead of flipping.
+                s.nrs_auto_move_acc -= dt;
+                s.nrs_auto_calm_acc -= dt;
+                if (s.nrs_auto_move_acc < 0.0) s.nrs_auto_move_acc = 0.0;
+                if (s.nrs_auto_calm_acc < 0.0) s.nrs_auto_calm_acc = 0.0;
+            }
+        }
+        const double since_change =
+            (s.nrs_auto_change.QuadPart == 0) ? 1e9
+                : (double)(now.QuadPart - s.nrs_auto_change.QuadPart) / (double)fq.QuadPart;
+        bool switched = false;
+        if (s.nrs_auto_state == 0u && s.nrs_auto_move_acc >= s.nrs_auto_enter_s && since_change >= s.nrs_auto_dwell_s)
+        {
+            s.nrs_auto_state = 1u;
+            s.nrs_auto_change = now;
+            s.nrs_auto_move_acc = 0.0; s.nrs_auto_calm_acc = 0.0;
+            nrs_auto_apply(s, s.nrs_auto_low, motion_px, "motion");
+            switched = true;
+        }
+        else if (s.nrs_auto_state == 1u && s.nrs_auto_calm_acc >= s.nrs_auto_calm_s && since_change >= s.nrs_auto_dwell_s)
+        {
+            s.nrs_auto_state = 0u;
+            s.nrs_auto_change = now;
+            s.nrs_auto_move_acc = 0.0; s.nrs_auto_calm_acc = 0.0;
+            nrs_auto_apply(s, s.nrs_auto_high, motion_px, "still");
+            switched = true;
+        }
+        if (switched || s.nrs_auto_logs == 0ull || (s.nrs_auto_logs % 600ull) == 0ull)
+        {
+            const unsigned pw = s.nrs_pw[0] ? s.nrs_pw[0] : s.nrs_w;
+            const unsigned ph = s.nrs_ph[0] ? s.nrs_ph[0] : s.nrs_h;
+            char l[280];
+            snprintf(l, sizeof l,
+                     "[MGPU][NRAUTO][LIVE] flow=%.3fpx state=%s work=%ux%u move_acc=%.2f calm_acc=%.2f",
+                     (double)motion_px, s.nrs_auto_state == 1u ? "LOW" : "HIGH", pw, ph,
+                     s.nrs_auto_move_acc, s.nrs_auto_calm_acc);
+            mgpu::diag::info(l);
+        }
+        ++s.nrs_auto_logs;
     }
 #include "local_nr.inc"
 
@@ -15823,8 +16098,22 @@ namespace
                 // than native, fed by a bilinear upscale - exactly what the proxy's 1.50
                 // step did, work=5760x3240), and exactly 1.0 degenerates to the plain 1:1
                 // path, which is the baseline every ladder wants as its first rung.
-                const float sxl = (nrs_scx > 0.05f) ? nrs_scx : nrs_sc;
-                const float syl = (nrs_scy > 0.05f) ? nrs_scy : nrs_sc;
+                float sxl = (nrs_scx > 0.05f) ? nrs_scx : nrs_sc;
+                float syl = (nrs_scy > 0.05f) ? nrs_scy : nrs_sc;
+                // Keep the NR work buffer at the stable 4K extent (>=1690x950) on
+                // lower display resolutions. At 2K a relative 0.44 scale drops the
+                // work extent to 1126x634 and the NR output turns temporally noisy;
+                // raising the effective scale to 1690/w makes 2K use 1690x950 too.
+                // At 4K and above do NOT raise a lower requested scale back to 0.44:
+                // forcing 1690x950 made NRScale=0.30 silently run at 44% (NGX 34 ms
+                // on the 3070 Ti in the 2026-12-22 perf log) and the slider below
+                // 0.44 did nothing. Respect the user's 4K scale (0.30 -> 1152x648).
+                // Respect the user's NRScale at every display resolution, including 2K.
+                // The old 1690-wide floor silently raised 2K NRScale values below
+                // 0.66 (for example 0.48 -> 0.66), so the network resolution
+                // slider/ini did not actually control the 2K work extent.
+                const float nrs_min_w = 0.0f;
+                (void)nrs_min_w;
                 // 2026-10-12: the scale is capped at 1.00. A larger network needs a larger
                 // FEATURE, and rebuilding a feature leaks NGX memory that release never
                 // returns (measured +1.5-2.4 GB per rebuild). Supersampling was a sweep
@@ -15884,6 +16173,7 @@ namespace
                         snprintf(pk, sizeof pk, "NRScale%u", pi + 1u);
                         float ps = ini_read_float(pk, -1.0f);
                         if (ps < 0.05f || ps > 4.0f) ps = (pi == 0u) ? nrs_sc : 1.0f;
+                        if (ps < nrs_min_w) ps = nrs_min_w;
                         if (ps > capsc) ps = capsc;
                         unsigned pw = (unsigned)((double)s.width  * (double)ps + 0.5);
                         unsigned ph = (unsigned)((double)s.height * (double)ps + 0.5);
@@ -15920,6 +16210,32 @@ namespace
                     s.nrs_dev = ndev;
                     s.nrs_cre_v = (void *)p_cre;   // [OURS] NRS: stashed for live scale changes
                     s.nrs_live = true;
+                    s.nrs_auto = ini_has_key("NRAutoScale") && ini_read_flag("NRAutoScale");
+                    if (s.nrs_auto)
+                    {
+                        const float base = (nrs_scx > 0.05f) ? nrs_scx : nrs_sc;
+                        s.nrs_auto_low = std::clamp(ini_read_float("NRAutoMin", base), 0.05f, capsc);
+                        s.nrs_auto_high = std::clamp(ini_read_float("NRAutoMax", (base < 0.50f) ? 0.50f : base), 0.05f, capsc);
+                        if (s.nrs_auto_low > s.nrs_auto_high) { const float t = s.nrs_auto_low; s.nrs_auto_low = s.nrs_auto_high; s.nrs_auto_high = t; }
+                        s.nrs_auto_move_px = std::clamp(ini_read_float("NRAutoMovePx", 2.50f), 0.10f, 16.0f);
+                        s.nrs_auto_still_px = std::clamp(ini_read_float("NRAutoStillPx", 1.30f), 0.05f, s.nrs_auto_move_px);
+                        s.nrs_auto_enter_s = std::clamp(ini_read_float("NRAutoEnterMs", 350.0f) * 0.001f, 0.05f, 5.0f);
+                        s.nrs_auto_calm_s = std::clamp(ini_read_float("NRAutoCalmMs", 800.0f) * 0.001f, 0.05f, 10.0f);
+                        s.nrs_auto_dwell_s = std::clamp(ini_read_float("NRAutoDwellMs", 600.0f) * 0.001f, 0.0f, 10.0f);
+                        s.nrs_auto_state = (base < (s.nrs_auto_low + s.nrs_auto_high) * 0.5f) ? 1u : 0u;
+                        s.nrs_auto_move_acc = 0.0; s.nrs_auto_calm_acc = 0.0;
+                        s.nrs_auto_t0.QuadPart = 0; s.nrs_auto_change.QuadPart = 0;
+                        char al[360];
+                        snprintf(al, sizeof al,
+                                 "[MGPU][NRAUTO] armed: flow mean |mv| selects NR work scale %.3f..%.3f "
+                                 "(move>=%.2fpx %.0fms, still<=%.2fpx %.0fms, dwell %.0fms, start=%s)",
+                                 (double)s.nrs_auto_low, (double)s.nrs_auto_high,
+                                 (double)s.nrs_auto_move_px, (double)(s.nrs_auto_enter_s * 1000.0f),
+                                 (double)s.nrs_auto_still_px, (double)(s.nrs_auto_calm_s * 1000.0f),
+                                 (double)(s.nrs_auto_dwell_s * 1000.0f),
+                                 s.nrs_auto_state == 1u ? "low" : "high");
+                        mgpu::diag::info(al);
+                    }
                     // PX1 is per pass: independent low-size history, GuidedFit
                     // coefficients, descriptors and strength. Arm every built pass so
                     // a live 100% -> reduced change already has its own instance.
@@ -16362,6 +16678,19 @@ namespace
             h = make_tex(ndev, s.width, s.height, nrfmt,
                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.tex_pong);
+        // [OURS] AsyncNR: two published snapshots. COMMON is both the create state
+        // and the resting state the presenter names in its transition.
+        if (SUCCEEDED(h) && s.async_nr)
+        {
+            for (unsigned ai = 0; ai < 2u && SUCCEEDED(h); ++ai)
+                h = make_tex(ndev, s.width, s.height, nrfmt,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_COMMON, &s.tex_async[ai]);
+            if (SUCCEEDED(h))
+                mgpu::diag::info("[MGPU][ASYNCNR] AsyncNR=1: present reads last completed NR snapshot "
+                                 "(non-blocking, one frame delayed); NR keeps running on GPU 1.");
+        }
+        // ExperimentalFG rolled back: no extra 4K overlay texture is allocated.
         if (SUCCEEDED(h)) h = make_buf(ndev, 1024, D3D12_HEAP_TYPE_READBACK, &s.nr_read);
         // R338 (StrobeCalib=1 only): the two 64x64 boxes, output and input, one readback. A failure turns the
         // calibrator off and never fails the arm.
@@ -16431,10 +16760,15 @@ namespace
         // PWARP owns a separate presenter output and never feeds it back to NGX.
         if (SUCCEEDED(h))
             (void)mgpu::pwarp::arm(ndev, s.width, s.height, nrfmt);
-        // NRREUSE owns the per-frame edit cache for NRCadence=3; armed once,
-        // used only when cadence is 3 so the panel can toggle it live.
-        if (SUCCEEDED(h))
-            (void)mgpu::reuse::arm(ndev, s.width, s.height, nrfmt);
+        // NRREUSE: never arm on NRCadence=1; it is armed lazily when the user
+        // switches to every-2, so every-1 has no reuse module allocated at all.
+        s.reuse_fmt = (unsigned)nrfmt;
+        if (SUCCEEDED(h) && s.nr_cadence_cfg != 1u)
+            s.reuse_armed = mgpu::reuse::arm(ndev, s.width, s.height, nrfmt);
+        // BIDI: strict period-2 two-sided rebuild (DLSSNR-AMD schedule), used
+        // only for NRCadence=2; cadence 3 stays on the unidirectional module.
+        // BIDI disabled 20261223: use single-sided PRISM-CARRY like Silver live build.
+        // (void)mgpu::bidi::arm(ndev, s.width, s.height, nrfmt);
         // x1 keeps the accepted spare tex_pong destination. x2 needs a third
         // texture: tex_out holds pass 1 and tex_pong holds the final NR answer.
         if (SUCCEEDED(h) && mgpu::psync::active())
@@ -16480,6 +16814,12 @@ namespace
                     xi.mvec_w = s.width; xi.mvec_h = s.height;
                     xi.mvec_scale_x = 1.0f; xi.mvec_scale_y = 1.0f;
                 }
+                // XeSS must not trust the title's raw MV: Silver's candidates
+                // never passed the R258 warp test and NR uses pure optical flow.
+                // Arm PairFlow on GPU1 so XeSS consumes the same validated flow
+                // as DLSS FG, downsampled into XeSS's armed proxy MV.
+                mgpu::fgpair::set_queue(s.nq);
+                (void)mgpu::fgpair::arm(ndev, true, s.width, s.height, nrfmt);
                 mgpu::xess::arm(xi);
             }
         }
@@ -17164,7 +17504,8 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     const double r313_rb0 = mgpu::strace::now_ms();
     UINT rcount = 2u;   // BB1: the count the chain was made with
     { std::lock_guard<std::mutex> lk(S.cs); rcount = S.present_buffers; }
-    const HRESULT rb = sc->ResizeBuffers(rcount, buf_w, buf_h, want_fmt, 0);
+    const HRESULT rb = sc->ResizeBuffers(rcount, buf_w, buf_h, want_fmt,
+                                         g_swap_create_flags.load(std::memory_order_relaxed));
     if (SUCCEEDED(rb) && mgpu::xess::on()) mgpu::xess::notify_resize();
     if (mgpu::strace::on()) { char d[96]; snprintf(d, sizeof d, "%ux%u fmt=%d, %.2f ms", buf_w, buf_h, (int)want_fmt, mgpu::strace::now_ms() - r313_rb0); mgpu::strace::ev(mgpu::strace::R_BT, "ResizeBuffers", d, (unsigned)rb); }
 
@@ -18720,6 +19061,9 @@ static void write_last_launch(const char *stage, const ll_snapshot *s)
     fprintf(f, "Stage=%s\r\n", stage);
     fprintf(f, "Build=%s\r\n", g_ll_build[0] ? g_ll_build : "unknown");
     fprintf(f, "When=%04u-%02u-%02u %02u:%02u:%02u\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    fprintf(f, "Engine=%s\r\n", mgpu::engine::name());
+    fprintf(f, "EngineConfidence=%s\r\n", mgpu::engine::confidence());
+    fprintf(f, "ReShadeProxy=%s\r\n", mgpu::engine::proxy());
     fprintf(f, "SelectionValid=%d\r\n", sel.valid ? 1 : 0);
     fprintf(f, "GameAdapterLuid=0x%08X-0x%08X\r\n", (unsigned)sel.game_luid.HighPart, (unsigned)sel.game_luid.LowPart);
     fprintf(f, "GameLuidFromSwapchain=%d\r\n", sel.game_luid_from_swapchain ? 1 : 0);
@@ -20333,6 +20677,7 @@ void ui_read(ui_state &out)
     out.armed       = s.armed;
     out.summarised  = s.summarised;
     out.neural      = s.neural;
+    out.exp_fg      = s.exp_fg;
     out.nr_ok       = s.nr_ok;
     // The header cannot see MAX_PASSES (it is private to this file), so
     // ui_state::intensity carries a second copy of the bound. A duplicated
@@ -20676,16 +21021,27 @@ void ui_set_passes(unsigned n)
 // switching cadence never waits for an old launch/land state to drain.
 void ui_set_cadence(unsigned n)
 {
-    if (n != 2u && n != 3u && n != 4u) n = 1u;
+    if (n != 2u && n != 3u && n != 4u && n != 5u) n = 1u;
     stream_state &s = str();
     unsigned was;
     {
         std::lock_guard<std::mutex> lk(s.cs);
         was = s.nr_cadence;
-        if (was == n) return;
+        if (s.nr_cadence_cfg == n && !s.nr_shake_c1 && was == n) return;
+        s.nr_cadence_cfg = n;
+        s.nr_shake_c1 = false;
+        s.nr_shake_calm = 0u;
+        s.nr_shake_active_frames = 0u;
+        s.nr_shake_cooldown = 0u;
         s.nr_cadence = n;
         mgpu::reuse::set_cadence(n);
+        mgpu::bidi::invalidate();
         s.nr_cadence_wait = 0;
+        s.nr_c4_phase = 0u;
+        s.nr_c4_phase = 0u;
+        s.nr_last_eval_f = 0;
+        s.nr_last_eval_fi = 0;
+        s.nr_p1_last_eval_fi = 0;
         s.nr_cadence_hold_said = false;
         s.nr_reuse_have_edit = false;
     }
@@ -21070,7 +21426,44 @@ void ui_set_neural(bool on)
     snprintf(l, sizeof l, "[MGPU][P6.4] neural stage %s (handles kept alive either way)",
              on ? "ON" : "OFF - transport only, the worker presents the LIVE game frame");
     mgpu::diag::info(l);
-    if (mgpu::t119::panel_persist()) ui_ini_write("Neural", on ? 1 : 0);   // T1.17
+    mgpu::t119::set_auto_frame_cap_enabled(on);
+    mgpu::xess::reset_auto_cap();
+    // The Neural toggle is runtime state the next launch reads back. Write it
+    // unconditionally: with PanelPersist=0 this line used to be skipped, so an
+    // OFF toggle never reached mgpu.ini and the next launch came up Neural=1
+    // with FrameCapAuto=1, immediately auto-locking the game again.
+    ui_ini_write("Neural", on ? 1 : 0);
+}
+
+void ui_set_exp_fg(bool on)
+{
+    stream_state &s = str();
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (s.exp_fg == on) return;
+        s.exp_fg = on;
+        if (on)
+        {
+            if (s.passes < 2u) s.passes = 2u;
+            s.nr_cadence = 2u;
+            s.nr_cadence_cfg = 2u;
+            s.nr_shake_c1 = false;
+            s.nr_shake_calm = 0u;
+            s.nr_shake_active_frames = 0u;
+            s.nr_shake_cooldown = 0u;
+            mgpu::reuse::set_cadence(2u);
+            s.nr_cadence_wait = 0;
+            s.nr_c4_phase = 0u;
+            s.nr_last_eval_f = 0;
+            s.nr_last_eval_fi = 0;
+            s.nr_reuse_have_edit = false;
+        }
+        ++s.intensity_edits;
+    }
+    mgpu::diag::info(on
+        ? "[MGPU][EXPFG] 实验fg ON: pass1 every 1 frame -> FG real frame; pass2 every 2 frames."
+        : "[MGPU][EXPFG] 实验fg OFF.");
+    ui_ini_write("ExperimentalFG", on ? 1 : 0);
 }
 
 bool stream_neural_enabled()
@@ -21078,6 +21471,14 @@ bool stream_neural_enabled()
     stream_state &s = str();
     std::lock_guard<std::mutex> lk(s.cs);
     return s.neural;
+}
+
+bool exp_fg_enabled()
+{
+    // Called from fg::record while stream_poll already holds s.cs. Locking the
+    // same non-recursive mutex here throws system_error -> fail-fast. A plain
+    // bool read is sufficient: the switch is only flipped by the UI thread.
+    return str().exp_fg;
 }
 
 // Cycle which pass the steps act on: all -> 1 -> 2 -> ... -> passes -> all.
@@ -21340,6 +21741,7 @@ void stream_request()
             s.present_vsync = (unsigned)ini_read_sr_int("PresentVsync", 1, 0, 1);
             s.sr_snippet    = (unsigned)ini_read_sr_int("SRSnippet", 1, 0, 1);
             s.rw_on         = (unsigned)ini_read_sr_int("RingWindow", 0, 0, 1);
+            if (s.rw_on != 0u) s.rw = stream_state::RW_MIN;   // start at 2 frames, not RING: prefetch needs an arrived next frame immediately
             s.sr_mv_mode    = (unsigned)ini_read_sr_int("SRMvLowRes", 0, 0, 2);
             s.seal_valid_on = (unsigned)ini_read_sr_int("MVecSealValid", 0, 0, 1);   // R331
             if (s.seal_valid_on != 0u)
@@ -21526,8 +21928,54 @@ void stream_request()
             mgpu::diag::warn(pl);
         }
     }
-    s.nr_cadence = ini_read_cadence();
+    // Every game entry starts in the simple default mode: every-1-frame full NR.
+    // The UI's "每2帧" mode switches live to uniform 2-reuse cadence3 via ui_set_cadence(3).
+    s.nr_cadence = 1u;
+    s.nr_cadence_cfg = 1u;
+    s.nr_c3_consumed = ini_read_flag("Cadence3Consumed");
+    if (ini_read_cadence() != 1u)
+        mgpu::diag::info("[MGPU][NRCADENCE] startup default every-1 full NR; UI mode '每2帧' selects uniform 2-reuse cadence3.");
+    s.nr_shake_enable = !ini_has_key("ShakeCadence1") || ini_read_flag("ShakeCadence1");
+    s.nr_shake_enter = std::clamp(ini_read_float("ShakeEnterPx", 6.0f), 1.0f, 32.0f);
+    s.nr_shake_exit = std::clamp(ini_read_float("ShakeExitPx", 2.5f), 0.1f, s.nr_shake_enter);
+    s.nr_shake_hold = (unsigned)std::clamp((int)ini_read_float("ShakeCalmFrames", 2.0f), 1, 1200);
+    s.nr_shake_max_frames = (unsigned)std::clamp((int)ini_read_float("ShakeMaxFrames", 360.0f), 60, 3600);
+    s.nr_shake_cooldown_frames = (unsigned)std::clamp((int)ini_read_float("ShakeCooldownFrames", 60.0f), 0, 600);
+    s.nr_shake_period = (unsigned)std::clamp((int)ini_read_float("ShakePeriod", 2.0f), 2, 8);
+    s.nr_shake_duty = (unsigned)std::clamp((int)ini_read_float("ShakeDuty", 1.0f), 1, (int)s.nr_shake_period - 1);
+    s.nr_shake_speed = std::clamp(ini_read_float("ShakeSpeed", 1.0f), 0.5f, 2.0f);
+    s.nr_shake_phase = 0u;
+                    s.nr_shake_phase_f = 0.0f;
+    s.nr_shake_phase_f = 0.0f;
+                    s.nr_shake_acc = 0.0f;
+    s.nr_shake_acc = 0.0f;
+    s.nr_shake_c1 = false;
+    s.nr_shake_calm = 0u;
+    s.nr_shake_active_frames = 0u;
+    s.nr_shake_cooldown = 0u;
+    if (s.nr_shake_enable && s.nr_cadence == 2u)
+        mgpu::diag::info("[MGPU][NRCADENCE][SHAKE] enabled for cadence2: enter/exit/calm/max/cooldown/period = "
+                         "ShakeEnterPx/ShakeExitPx/ShakeCalmFrames/ShakeMaxFrames/ShakeCooldownFrames/ShakePeriod; "
+                         "large shake alternates cadence 1/2 (033-style), static returns to 2 immediately.");
+    s.exp_fg = false;   // rolled back: experimental FG switch removed from this build
+    s.exp_fg_pong_valid = false;
+    s.async_nr = ini_read_flag("AsyncNR");
+    s.async_pending_valid = false;
+    s.async_show_valid = false;
+    s.async_pub_next = 0u;
+    s.async_pub_n = 0ull;
+    s.async_show_n = 0ull;
+    if (s.exp_fg)
+    {
+        if (s.passes < 2u) s.passes = 2u;
+        s.nr_cadence = 2u;
+        mgpu::diag::info("[MGPU][EXPFG] ExperimentalFG=1: pass1 every 1 frame, pass2 every 2 frames; FG real frame = pass1 full-frame NR output.");
+    }
     s.nr_cadence_wait = 0;
+    s.nr_c4_phase = 0u;
+    s.nr_last_eval_f = 0;
+    s.nr_last_eval_fi = 0;
+    s.nr_p1_last_eval_fi = 0;
     s.nr_cadence_hold_said = false;
     s.nr_reuse_have_edit = false;
     // F5 detail-reuse quality parameters (OptiScaler F5 0.1.30 defaults). Optional mgpu.ini overrides:
@@ -21555,6 +22003,8 @@ void stream_request()
         ini_read_float("PrismSteady", 0.50f),
         ini_read_float("PrismBand", 0.06f),
         ini_read_flag("PrismRealMV"));
+    mgpu::bidi::configure(ini_read_float("PrismSteady", 0.50f),
+                          ini_read_float("PrismBand", 0.06f));
     mgpu::reuse::set_cadence(s.nr_cadence);
     if (s.local_nr)
     {
@@ -24133,6 +24583,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // and the metric would quietly under-report the true motion gap. This is
     // the right unit, recorded where the seal is written.
     s.slot_game_frame[slot] = s.game_frames;
+    s.slot_qpc_submit[slot] = seal.qpc_submit;
     // Bind only a snapshot that precedes this colour seal. The history anchor
     // advances solely after a successful final neural output, never on a failed evaluate.
     if (mgpu::fg::capture_requested())
@@ -26100,6 +26551,14 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         (tot_ev != 0) ? (100.0 * (double)s.mvec_elapsed_hist[0] / (double)tot_ev)
                                       : 0.0);
                     mgpu::diag::info(el);
+                    if (s.cv_nr != 0u)
+                    {
+                        char cvl[360];
+                        snprintf(cvl, sizeof cvl,
+                            "[MGPU][R217][LIVE] NR late=%llu chained=%llu | fallback far=%llu old=%llu slot=%llu",
+                            s.cv_late, s.cv_built, s.cv_fb_far, s.cv_fb_old, s.cv_fb_slot);
+                        mgpu::diag::info(cvl);
+                    }
                 }
             }
 
@@ -26293,6 +26752,34 @@ void stream_poll()
     // question: is the bridge holding s.cs long enough to stall the GAME.
     sfdiag::hold_timer r168_poll(sfdiag::SITE_POLL);
     if (!s.armed || s.summarised) return;
+
+    // R510: close the previous submission before touching s.na/s.nl or any
+    // per-frame state. The worker has already recorded and submitted Present
+    // in between, on the same direct queue, so its CPU cost overlapped NGX.
+    if (s.nf_deferred) {
+        lk.unlock();
+        const DWORD dwr = WaitForSingleObject(s.nev, 5000);
+        lk.lock();
+        s.nf_deferred = false;
+        if (s.nf_def_job) mgpu::perf::job_done();
+        if (dwr == WAIT_OBJECT_0)
+            seal_consume(s, s.nf_def_f, s.nf_def_slot, s.nf_def_run, s.nf_def_cq, s.nf_def_ii);
+        if (dwr == WAIT_OBJECT_0 && s.async_nr && s.async_pending_valid)
+        {
+            // [OURS] AsyncNR: only now is the snapshot written; publish it to the
+            // presenter. The in-flight frame's snapshot is still being written in
+            // the other ping-pong slot, so present never waits for it.
+            s.async_show_slot = s.async_pending_slot;
+            s.async_show_valid = true;
+            s.async_pending_valid = false;
+            ++s.async_show_n;
+        }
+        if (s.nf_def_job && mgpu::t119::perf_active()) {
+            mgpu::perf::job_end(s.produced);
+            mgpu::perf::periodic(s.consumed);
+        }
+        s.nf_def_job = false;
+    }
 
     if (mgpu::t119::producer_active() && s.gfence != nullptr)
     {   // R300g1/R300g4/R300h (ProducerDiag / Gpu0Timers only): non-blocking. GetCompletedValue() never waits.
@@ -26906,12 +27393,185 @@ void stream_poll()
         // NR3: evaluate only 1 generated frame in N; the rest keep the last
         // output on screen (the same path as a superseded frame below).
         const bool fg_thin = fg_gen && mgpu::fgmap::thin_this();
-        // [OURS] Cadence is independent of Passes. NRCadence=3 is NR frame reuse:
-        // one full NR frame captures edit = log2(NR/base); the next two consumed
-        // frames are composed on GPU 1 as current game colour * exp2(warped edit).
-        // NRCadence=2/4 keep the legacy held-neural-output scheduling.
-        const bool cadence_reuse = (s.nr_cadence == 2u || s.nr_cadence == 3u) && mgpu::reuse::active();
-        const unsigned cadence = (s.nr_cadence == 4u) ? s.nr_cadence : 1u;
+        // [OURS] Cadence is independent of Passes.
+        // NRCadence=2: BIDI, strict period-2 two-sided rebuild (DLSSNR-AMD
+        // bidirectional schedule, +2 display delay; network unsplit).
+        // NRCadence=3: unidirectional reuse: 1 full NR frame captures
+        // edit = log2(NR/base); the next two consumed frames compose on GPU 1.
+        // NRCadence=4 keeps the legacy held-neural-output scheduling.
+        // [OURS] Large-shake temporary cadence1: only when configured NRCadence=2
+        // and Prism reuse is armed. Big camera shake makes cadence2 trails, so
+        // run every-frame fresh NR for a bounded window with hysteresis; the
+        // Prism shader normally refreshes motion_shake_px(), and probe_shake()
+        // refreshes it on cadence1 frames where Prism does not dispatch.
+        float shake_px = (s.nr_cadence_cfg != 1u) ? mgpu::reuse::motion_shake_px() : 0.0f;
+        if (s.nr_cadence_cfg != 1u) nrs_auto_tick(s, shake_px);   // every-1: no reuse-side tick
+        const bool cadence4_alt = (s.nr_cadence_cfg == 4u && s.nr_c3_consumed);
+        const bool shake_capable = s.nr_shake_enable &&
+                                   (s.nr_cadence_cfg == 2u || cadence4_alt) &&
+                                   mgpu::reuse::active();
+        const bool prev_shake_c1 = s.nr_shake_c1;
+        bool shake_c1_frame = false;
+        // Large-shake detection estimates a wave-middle cadence instead of
+        // actually dropping to cadence1. With the current 2/3-reuse baseline,
+        // the midpoint between the fast peak (cadence2, 1 reuse) and the
+        // 2/3-reuse valley is cadence3 (fixed 2 reuses).
+        unsigned shake_wave_cad = s.nr_cadence_cfg;
+        if (shake_capable)
+        {
+            if (s.nr_shake_cooldown > 0u) --s.nr_shake_cooldown;
+            if (!s.nr_shake_c1)
+            {
+                if (s.nr_shake_cooldown == 0u && shake_px >= s.nr_shake_enter)
+                {
+                    s.nr_shake_c1 = true;
+                    s.nr_shake_calm = 0u;
+                    s.nr_shake_active_frames = 0u;
+                    s.nr_shake_phase = 0u;
+                    s.nr_shake_phase_f = 0.0f;
+                    s.nr_shake_acc = 0.0f;
+                    char sl[300];
+                    snprintf(sl, sizeof sl,
+                             "[MGPU][NRCADENCE][SHAKE] shake window ON: avgMV=%.3fpx enter=%.2f; %s.",
+                             (double)shake_px, (double)s.nr_shake_enter,
+                             cadence4_alt ? "estimated wave-mid cadence2 fixed (1-reuse shadow), NOT cadence1"
+                                          : "033-style cadence 1/n fluctuation (never stays at cadence1)");
+                    mgpu::diag::info(sl);
+                }
+            }
+            else
+            {
+                ++s.nr_shake_active_frames;
+                if (shake_px <= s.nr_shake_exit)
+                {
+                    if (++s.nr_shake_calm >= s.nr_shake_hold)
+                    {
+                        s.nr_shake_c1 = false;
+                        s.nr_shake_calm = 0u;
+                        s.nr_shake_active_frames = 0u;
+                        s.nr_shake_phase = 0u;
+                    s.nr_shake_phase_f = 0.0f;
+                    s.nr_shake_acc = 0.0f;
+                        char sl[300];
+                        snprintf(sl, sizeof sl,
+                                 "[MGPU][NRCADENCE][SHAKE] shake window OFF -> cadence %u: calm %u seals, "
+                                 "avgMV=%.3fpx <= exit=%.2f.",
+                                 s.nr_cadence_cfg, s.nr_shake_hold, (double)shake_px, (double)s.nr_shake_exit);
+                        mgpu::diag::info(sl);
+                    }
+                }
+                else
+                {
+                    s.nr_shake_calm = 0u;
+                }
+                if (s.nr_shake_c1 && s.nr_shake_active_frames >= s.nr_shake_max_frames)
+                {
+                    s.nr_shake_c1 = false;
+                    s.nr_shake_calm = 0u;
+                    s.nr_shake_active_frames = 0u;
+                    s.nr_shake_phase = 0u;
+                    s.nr_shake_phase_f = 0.0f;
+                    s.nr_shake_acc = 0.0f;
+                    s.nr_shake_cooldown = s.nr_shake_cooldown_frames;
+                    char sl[300];
+                    snprintf(sl, sizeof sl,
+                             "[MGPU][NRCADENCE][SHAKE] watchdog off after %u seals, avgMV=%.3fpx; cooldown=%u.",
+                             s.nr_shake_max_frames, (double)shake_px, s.nr_shake_cooldown);
+                    mgpu::diag::info(sl);
+                }
+                else if (s.nr_shake_c1 && (s.nr_shake_active_frames == 1u || (s.nr_shake_active_frames % 60u) == 0u))
+                {
+                    char sl[300];
+                    snprintf(sl, sizeof sl,
+                             "[MGPU][NRCADENCE][SHAKE] fluctuation active frames=%u avgMV=%.3fpx enter=%.2f "
+                             "exit=%.2f calm=%u/%u period=%u phase=%u.",
+                             s.nr_shake_active_frames, (double)shake_px, (double)s.nr_shake_enter,
+                             (double)s.nr_shake_exit, s.nr_shake_calm, s.nr_shake_hold,
+                             s.nr_shake_period, s.nr_shake_phase);
+                    mgpu::diag::info(sl);
+                }
+            }
+            if (s.nr_shake_c1)
+            {
+                if (cadence4_alt)
+                {
+                    // Wave-middle estimate: never drop to cadence1. Use a
+                    // fixed cadence2 capture target (every 2 consumed frames,
+                    // 1 reuse) during the large-shake window; this is another
+                    // ~5 FPS below the previous 2/3 alternating wave middle.
+                    shake_wave_cad = 3u;
+                }
+                else
+                {
+                    // Fixed 033-style pattern with an explicit duty: ShakeDuty of
+                    // every ShakePeriod active frames run cadence1, the rest stay
+                    // cadence2. ShakePeriod=4/ShakeDuty=3 is 1,1,1,2.
+                    const unsigned step = (unsigned)s.nr_shake_phase_f % s.nr_shake_period;
+                    shake_c1_frame = (step < s.nr_shake_duty);
+                    s.nr_shake_phase_f += s.nr_shake_speed;
+                    if (s.nr_shake_phase_f >= (float)s.nr_shake_period)
+                        s.nr_shake_phase_f = fmodf(s.nr_shake_phase_f, (float)s.nr_shake_period);
+                    ++s.nr_shake_phase;
+                }
+            }
+        }
+        else if (s.nr_shake_c1)
+        {
+            s.nr_shake_c1 = false;
+            s.nr_shake_calm = 0u;
+            s.nr_shake_active_frames = 0u;
+            s.nr_shake_phase = 0u;
+                    s.nr_shake_phase_f = 0.0f;
+                    s.nr_shake_acc = 0.0f;
+            s.nr_shake_cooldown = 0u;
+        }
+        if (s.nr_cadence >= 2u && !s.reuse_armed && s.ndev_b != nullptr)
+        {
+            DXGI_FORMAT rf = (DXGI_FORMAT)s.reuse_fmt;
+            if (s.tex_in[0] != nullptr) rf = s.tex_in[0]->GetDesc().Format;
+            if ((unsigned)rf != 0u && mgpu::reuse::arm(s.ndev_b, s.width, s.height, rf))
+                s.reuse_armed = true;
+        }
+        const unsigned want_nr_cadence = s.nr_shake_c1
+            ? (cadence4_alt ? shake_wave_cad : (shake_c1_frame ? 1u : s.nr_cadence_cfg))
+            : s.nr_cadence_cfg;
+        if (s.nr_cadence != want_nr_cadence)
+        {
+            const unsigned old_cad = s.nr_cadence;
+            const bool shake_state_changed = (prev_shake_c1 != s.nr_shake_c1);
+            s.nr_cadence = want_nr_cadence;
+            mgpu::reuse::set_cadence(want_nr_cadence);
+            if (shake_state_changed || !s.nr_shake_c1)
+            {
+                // Only enter/exit and normal cadence changes reset history.
+                // Alternating 1/2 inside the shake window must not invalidate
+                // bidi/reuse every other frame.
+                mgpu::bidi::invalidate();
+                s.nr_cadence_wait = 0u;
+                s.nr_c4_phase = 0u;
+                s.nr_last_eval_f = 0ull;
+                s.nr_last_eval_fi = 0ull;
+                s.nr_p1_last_eval_fi = 0ull;
+                s.nr_cadence_hold_said = false;
+                s.nr_reuse_have_edit = false;
+                mgpu::reuse::invalidate();
+            }
+            if (shake_state_changed || !s.nr_shake_c1 ||
+                s.nr_shake_active_frames == 1u || (s.nr_shake_active_frames % 60u) == 0u)
+            {
+                char sl[320];
+                snprintf(sl, sizeof sl,
+                         "[MGPU][NRCADENCE][SHAKE] applied cadence %u -> %u (avgMV=%.3fpx window=%d phase=%u/%u).",
+                         old_cad, want_nr_cadence, (double)shake_px, s.nr_shake_c1 ? 1 : 0,
+                         s.nr_shake_phase, s.nr_shake_period);
+                mgpu::diag::info(sl);
+            }
+        }
+        const bool bidi2 = (s.nr_cadence == 2u && mgpu::bidi::active());
+        const bool cadence_reuse = bidi2 ||
+            ((s.nr_cadence == 2u || s.nr_cadence == 3u ||
+              ((s.nr_cadence == 4u || s.nr_cadence == 5u) && s.nr_c3_consumed)) && mgpu::reuse::active());
+        const unsigned cadence = (s.nr_cadence == 4u || s.nr_cadence == 5u) ? s.nr_cadence : 1u;
         const bool cadence_due = cadence_reuse ? true
                                  : (cadence == 1u || s.nr_final == nullptr || s.nr_cadence_wait >= cadence - 1u);
         // B1 produces one local NR answer for every frame on GPU0.  The GPU1
@@ -26923,12 +27583,73 @@ void stream_poll()
         // shown frame had no detail to move, stand reuse down and run full NR.
         // The GPU1 readback is polled without blocking; this replaces the old
         // permanently-false gate (its readback was never cleared, so it latched).
-        const bool reuse_guard_hold = cadence_reuse && mgpu::reuse::motion_hold();
+        const bool reuse_guard_hold = cadence_reuse && !bidi2 && mgpu::reuse::motion_hold();
+        // [OURS] Hybrid cadence: advance on the game-frame grid when seals are
+        // dense, but never let a slow presented frame (gap >= cadence) skip the
+        // 1-full + (cadence-1)-reuse cycle. On Stellar Blade NGX costs ~33 ms
+        // on GPU1, so presented seals are 3-5 game frames apart; testing only
+        // f-last_eval >= cadence made EVERY presented frame a full NR evaluate
+        // (composes=59 vs captures=300), pinning GPU1 and crashing the driver.
+        // Requiring both the game-frame delta AND cadence-1 reuse frames keeps
+        // 异环's 3-frame grid while restoring 2/3 reuse on 剑星.
+        // BIDI cadence=2 is strictly alternating by consumed frame (wait 0 -> 1),
+        // independent of game-frame delta, so the two-sided schedule stays in
+        // lockstep (capture, compose, capture, compose...). Cadence=3 keeps the
+        // hybrid game-frame grid + reuse-count gate.
+        // Cadence=3 is now keyed to the GAME frame clock (slot_game_frame),
+        // not to two accumulated reuse frames.  On Silver Palace the consumer
+        // skips roughly one seal in three when a batch is already superseded;
+        // those skipped seals never incremented nr_cadence_wait, so a 3-frame
+        // cadence drifted to elapsed=4.  Keying the full-NR edge to gnow makes
+        // the capture land on a 3-game-frame grid even when an intermediate
+        // seal was skipped.  If fewer than two composes happened, compose_motion
+        // reports the frame count it actually accumulated and gpu1_context
+        // scales the composite by elapsed/composed.
+        const unsigned long long gnow_sched =
+            (s.slot_game_frame[slot] != 0ull) ? s.slot_game_frame[slot] : f;
+        // NRCadence=4 consumed-frame rhythm requested by the user:
+        //   new -> reuse1 -> reuse2 -> new -> reuse1 -> reuse2 -> reuse3 -> new
+        // i.e. capture intervals alternate 3,4 consumed frames (2 then 3 reuses),
+        // not a fixed 3-reuse block. nr_c4_phase flips after every full capture.
+        const unsigned cadence4_target = (s.nr_c4_phase == 0u) ? 3u : 4u; // alternating 2-reuse, 3-reuse cycle
+        // NRCadence=5: fixed 4-reuse cycle (capture, reuse1, reuse2, reuse3, reuse4).
+        const bool shake_wave_mid = s.nr_shake_c1 && cadence4_alt;
+        // Wave-middle: fixed capture gap 2 (1 reuse per cycle), about another
+        // 5 FPS below the 2/3 alternating version, but never cadence1.
+        const unsigned shake_wave_target = 2u;
+        const unsigned cadence_show_target = (((s.nr_cadence == 3u) && shake_wave_mid)
+                                              ? shake_wave_target
+                                              : ((s.nr_cadence == 4u && s.nr_c3_consumed)
+                                                  ? cadence4_target
+                                                  : ((s.nr_cadence == 5u && s.nr_c3_consumed) ? 5u : s.nr_cadence)));
+        const bool reuse_due = cadence_reuse &&
+                               (bidi2 ? ((s.nr_cadence_wait + 1u) >= 2u)
+                                      : ((s.nr_cadence == 3u || ((s.nr_cadence == 4u || s.nr_cadence == 5u) && s.nr_c3_consumed))
+                                             ? (s.nr_c3_consumed
+                                                    ? ((s.nr_cadence_wait + 1u) >= cadence_show_target)
+                                                    : (s.nr_last_eval_fi == 0ull ||
+                                                       gnow_sched < s.nr_last_eval_fi ||
+                                                       (gnow_sched - s.nr_last_eval_fi) >=
+                                                           (unsigned long long)cadence_show_target))
+                                             : (s.nr_last_eval_f == 0ull || f < s.nr_last_eval_f ||
+                                                ((f - s.nr_last_eval_f) >= (unsigned long long)s.nr_cadence &&
+                                                 (s.nr_cadence_wait + 1u) >= s.nr_cadence))));
         const bool reuse_hold = cadence_reuse && !reuse_guard_hold && nr_eligible &&
-                                mvec_fresh &&
+                                (bidi2 || !mgpu::reuse::uses_flow_carry() || mvec_fresh) &&
                                 s.nr_reuse_have_edit &&
-                                s.nr_final != nullptr && s.nr_cadence_wait < s.nr_cadence - 1u;
-        const bool run_nr = nr_eligible && !reuse_hold && (cadence_reuse ? true : cadence_due);
+                                s.nr_final != nullptr && !reuse_due;
+        // Multi-pass cadence (3-pass NR only): with Passes=3 on the cadence-2 Prism carry path,
+        // pass 1 keeps evaluating on the reuse frames as well (every 1 frame),
+        // while pass 2/3 only run on the capture frame (every 2 frames). The
+        // reuse frame still displays the carried final-chain edit, so this adds
+        // pass-1 temporal freshness without introducing a 1-pass/3-pass pulse.
+        const bool pass1_every = !bidi2 && s.nr_cadence == 2u &&
+                                 (s.passes == 3u || (s.exp_fg && s.passes >= 2u)) && !s.local_nr &&
+                                 !s.sr_ready && s.p1f_mode == 0u && !s.p2r_on &&
+                                 s.p2f_mode == 0u && !mgpu::ensemble::active();
+        const bool pass1_only = reuse_hold && pass1_every;
+        const bool run_nr = pass1_only ||
+                            (nr_eligible && !reuse_hold && (cadence_reuse ? true : cadence_due));
         if (nr_eligible)
         {
             if (reuse_hold)
@@ -26940,13 +27661,16 @@ void stream_poll()
                     char cl[240];
                     snprintf(cl, sizeof cl,
                              "[MGPU][NRCADENCE] reuse f=%llu: current game colour + warped last NR edit (hold %u/%u).",
-                             f, s.nr_cadence_wait, s.nr_cadence - 1u);
+                             f, s.nr_cadence_wait, cadence_show_target - 1u);
                     mgpu::diag::info(cl);
                 }
             }
             else if (run_nr)
             {
                 s.nr_cadence_wait = 0;
+                if (s.nr_cadence == 4u && s.nr_c3_consumed) s.nr_c4_phase ^= 1u;
+                if (shake_wave_mid && s.nr_cadence == 3u) ++s.nr_shake_phase;
+                if (cadence_reuse) s.nr_last_eval_f = f;
                 // hold_said stays latched: log one reuse per cadence change,
                 // not one every 3-frame cycle (was ~20 lines/s).
             }
@@ -27025,7 +27749,7 @@ void stream_poll()
             use_cq = (r343_half_of(s, f) == ii);
             if (!use_cq) ++s.cq_fails;
         }
-        else if (s.copy_queue && run_nr && s.cq != nullptr)
+        else if (s.copy_queue && (run_nr || reuse_hold || !s.neural) && s.cq != nullptr)
         {
             ii = (unsigned)(f & 1ull);
             // Never re-issue for a frame the overrun check already walked past.
@@ -27046,12 +27770,15 @@ void stream_poll()
             // T1.12 (PerfPrefetch=1 only): arm the first frame that will ARRIVE after now, on the parity the
             // running evaluate is not reading, and spend no DMA on frames in between that will not be evaluated.
             const bool pf_on = mgpu::t119::prefetch_active();
-            const unsigned long long arm_n = pf_on ? mgpu::perf::arm_target(completed, f) : 0ull;
+            const unsigned long long arm_n = pf_on ? (cadence_reuse ? (f + 1ull)
+                                                             : (run_nr ? mgpu::perf::arm_target(completed, f)
+                                                                       : std::min(completed, f + 1ull))) : 0ull;
             if (pf_on && arm_n > want) want = arm_n;
             bool ok = true;
             while (ok && s.cq_issued < want)
             {
                 unsigned long long n = s.cq_issued + 1;
+                if (pf_on && n < f) n = f;   // catch-up: skip frames that will never be presented; never DMA them
                 if (pf_on && n > f && n < arm_n) n = arm_n;   // T1.12: jump over frames that will not be evaluated
                 ok = stream_cq_submit(s, n, (unsigned)(n & 1ull));   // R343: key absent, the half is the parity as before
                 if (ok)
@@ -27064,6 +27791,32 @@ void stream_poll()
             }
             use_cq = (s.cq_issued >= f);
             if (!use_cq) ++s.cq_fails;
+            if (run_nr)
+            {
+                static unsigned long long dbg_e = 0;
+                if (++dbg_e == 1ull)
+                {
+                    char db[260];
+                    std::snprintf(db, sizeof db,
+                                  "[MGPU][R501] f=%llu comp=%llu reuse=%d cad=%d cq_issued=%llu half_f0=%llu half_f1=%llu use_cq=%d",
+                                  f, completed, reuse_hold ? 1 : 0, cadence_reuse ? 1 : 0,
+                                  s.cq_issued, s.half_frame[0], s.half_frame[1], use_cq ? 1 : 0);
+                    mgpu::diag::info(db);
+                }
+            }
+            if (mgpu::t119::perf_active())
+            {
+                static unsigned long long dbg_n = 0;
+                if (++dbg_n == 1ull)
+                {
+                    char db[260];
+                    std::snprintf(db, sizeof db,
+                                  "[MGPU][R500] f=%llu comp=%llu run=%d reuse=%d cad=%d cq_issued=%llu half_f0=%llu half_f1=%llu use_cq=%d",
+                                  f, completed, run_nr ? 1 : 0, reuse_hold ? 1 : 0, cadence_reuse ? 1 : 0,
+                                  s.cq_issued, s.half_frame[0], s.half_frame[1], use_cq ? 1 : 0);
+                    mgpu::diag::info(db);
+                }
+            }
         }
         if (run_nr)   // R343 (FIX6): the half this evaluate reads; a latch issued during it targets the other. An inline unpack lands in ii too.
         {
@@ -28026,8 +28779,9 @@ void stream_poll()
                 // ZERO field - under reuse that made every full NR frame reproject
                 // stationary while the reuse frames warped real MV -> full-screen
                 // flicker. Let NR have real vectors while cadence reuse is active.
-                const bool reuse_mv_nr = (s.nr_cadence == 2u || s.nr_cadence == 3u) &&
-                                         mgpu::reuse::active();
+                const bool reuse_mv_nr = ((s.nr_cadence == 2u || s.nr_cadence == 3u || s.nr_cadence == 4u || s.nr_cadence == 5u) &&
+                                         mgpu::reuse::active()) ||
+                                        (s.nr_cadence == 2u && mgpu::bidi::active());
                 const bool r311e_zero = !reuse_mv_nr && (s.fg_real_mv || s.r309_aside ||
                                         (g_mvec_x_active.load(std::memory_order_relaxed) && s.x_verdicts == 0u));
                 if (s.mvec_mode == 3 && r311e_zero && !s.r309_zero_ready &&
@@ -28077,17 +28831,26 @@ void stream_poll()
                 const unsigned long long gnow =
                     (s.slot_game_frame[slot] != 0ull) ? s.slot_game_frame[slot] : f;
                 unsigned long long mv_elapsed = 1ull;
-                if (s.nr_last_eval_fi != 0 && gnow > s.nr_last_eval_fi)
-                    mv_elapsed = gnow - s.nr_last_eval_fi;
-                if (mv_elapsed > 64ull) mv_elapsed = 64ull;   // a resync, not motion
+                if (!pass1_only)
                 {
-                    const unsigned bkt = (unsigned)((mv_elapsed >= 8ull) ? 7ull
-                                                                        : (mv_elapsed - 1ull));
-                    ++s.mvec_elapsed_hist[bkt];
-                    if (mv_elapsed > s.mvec_elapsed_max) s.mvec_elapsed_max = mv_elapsed;
+                    if (s.nr_last_eval_fi != 0 && gnow > s.nr_last_eval_fi)
+                        mv_elapsed = gnow - s.nr_last_eval_fi;
+                    if (mv_elapsed > 64ull) mv_elapsed = 64ull;   // a resync, not motion
+                    {
+                        const unsigned bkt = (unsigned)((mv_elapsed >= 8ull) ? 7ull
+                                                                            : (mv_elapsed - 1ull));
+                        ++s.mvec_elapsed_hist[bkt];
+                        if (mv_elapsed > s.mvec_elapsed_max) s.mvec_elapsed_max = mv_elapsed;
+                    }
+                    s.nr_last_eval_fi = gnow;   // B1: game frames, see above
                 }
-                s.nr_last_eval_fi = gnow;   // B1: game frames, see above
+                unsigned long long p1_elapsed = 1ull;
+                if (s.nr_p1_last_eval_fi != 0 && gnow > s.nr_p1_last_eval_fi)
+                    p1_elapsed = gnow - s.nr_p1_last_eval_fi;
+                if (p1_elapsed > 64ull) p1_elapsed = 64ull;
+                s.nr_p1_last_eval_fi = gnow;
                 const float mv_el = (float)mv_elapsed;
+                const float p1_mv_el = (float)p1_elapsed;
 
                 // ---- R102: the evaluated extent ----
                 //
@@ -28260,7 +29023,8 @@ void stream_poll()
                     mgpu::diag::warn("[MGPU][R217] ScaleMode=whole runs its own two passes - the "
                                      "pass count is not used while it is on. Said once.");
                 }
-                const unsigned npass = s.local_nr ? 1u : (vr_wh ? 2u : s.passes);   // B1 is fixed x1 in this version
+                const unsigned npass = pass1_only ? 1u
+                                           : (s.local_nr ? 1u : (vr_wh ? 2u : s.passes));   // B1 is fixed x1 in this version
                 // R217: a frame where a scale mode turns on or off (the first
                 // frame, a calibration frame) resets every pass's history, so
                 // no pass blends a history built at another size.
@@ -28691,7 +29455,7 @@ void stream_poll()
                     const bool p2r_in = p1f_here ? true : p2r_in0;
                     const UINT rbx = fx, rby = p1f_here ? 0u : rby0;
                     const UINT rw = fw, rh = p1f_here ? s.height : rh0;
-                    float mv_el_k = mv_el_frame;
+                    float mv_el_k = (pi == 0u) ? (pass1_every ? p1_mv_el : mv_el_frame) : mv_el_frame;
                     if (own_el)
                     {
                         const unsigned long long lfi =
@@ -28765,8 +29529,9 @@ void stream_poll()
                         // vector by the elapsed count. That was the remaining
                         // difference from F5 and made the full NR answer step.
                         ID3D12Resource *mv_cmp = nullptr;
-                        if (!cv_here && !mvex_here && (s.nr_cadence == 2u || s.nr_cadence == 3u) &&
-                            mgpu::reuse::active())
+                        if (!cv_here && !mvex_here && (s.nr_cadence == 2u || s.nr_cadence == 3u || s.nr_cadence == 4u || s.nr_cadence == 5u) &&
+                            !(s.nr_cadence == 2u && mgpu::bidi::active()) &&
+                            mgpu::reuse::active() && !(pass1_every && pi == 0u))
                             mv_cmp = mgpu::reuse::compose_motion(s.nl, s.tex_mvec_r[ii],
                                                                  s.mvec_scale_x, s.mvec_scale_y);
                         s.nr_params->Set("DLSSNR.MVec", mv_cmp ? mv_cmp : (cv_here ? s.cv_out :
@@ -28779,9 +29544,22 @@ void stream_poll()
                         // motion while frame generation is active (fg_frac is
                         // 1.0 otherwise). With a thinned frame before this one
                         // mv_el is 2 and the product is one rendered step.
-                        // Composed motion already spans the whole gap -> 1.0.
-                        const float mv_k = mv_cmp ? 1.0f
-                            : (cv_here ? 1.0f : ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac);   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single
+                        // Composed motion normally spans the whole gap. But when
+                        // the CV ring fell back (late slot evicted) the composite
+                        // holds only the saved reuse frames + current = 3 frames,
+                        // while elapsed can be 4/5/6. Scale it up to the actual
+                        // elapsed count instead of under-warping by 25%+.
+                        const float mv_elapsed =
+                            ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac;
+                        float mv_k = 1.0f;
+                        if (mv_cmp)
+                        {
+                            const unsigned cf = mgpu::reuse::compose_motion_frames();
+                            if (cf > 0u && mv_elapsed > (float)cf)
+                                mv_k = mv_elapsed / (float)cf;
+                        }
+                        else if (!cv_here)
+                            mv_k = mv_elapsed;   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single
                         s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k);
                         s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k);
                         if (jout.apply)   // R300a7 (JitterSlot=1 only): the SLOT delta replaces R104's for this evaluate
@@ -28971,6 +29749,24 @@ void stream_poll()
                     if (pi == 1u && s.r332_p2_reset) { rst = 1u; s.r332_p2_reset = false;   // R332 (E12)
                         mgpu::diag::info("[MGPU][R332] Pass2Reset: live x1 -> x2, pass 2's first evaluate runs with "
                                          "DLSSNR.Reset=1 (its history predates the switch)."); }
+                    // NRCadence=2 trail control: consecutive NGX NR evaluates are
+                    // two game frames apart. Scaling that stale history by mv_el=2
+                    // lands rigid motion, but disocclusion/non-rigid pixels leave
+                    // an NGX-internal ghost that the reuse frame inherits and DLSS
+                    // FG then amplifies. Reset NGX history every evaluate on this
+                    // cadence; the Prism carry module (one-frame history) owns
+                    // temporal accumulation and stabilisation instead.
+                    if (s.nr_cadence == 2u && mgpu::reuse::active())
+                    {
+                        rst = 1u;
+                        static bool cad2_reset_said = false;
+                        if (!cad2_reset_said)
+                        {
+                            cad2_reset_said = true;
+                            mgpu::diag::info("[MGPU][NRREUSE] NRCadence=2: DLSSNR.Reset=1 every evaluate on every pass "
+                                             "(NGX 2-frame history off; Prism carry owns 1-frame temporal).");
+                        }
+                    }
                     // NGX and PX1 must cross the same discontinuity together:
                     // recreation, native/reduced switches and history gates all
                     // invalidate this pass's confidence image, not the other passes'.
@@ -29560,7 +30356,7 @@ void stream_poll()
                     // x2 uses psync_out because both ping-pong textures are still live.
                     ID3D12Resource *const psync_dst = (npass == 1u) ? s.tex_pong : s.psync_out;
                     ID3D12Resource *const psync_base = (pi == 0u) ? nr_color : s.tex_in[ii];
-                    if (!rsd_here && mgpu::psync::active() && pi + 1u >= npass &&
+                    if (!rsd_here && !pass1_only && mgpu::psync::active() && pi + 1u >= npass &&
                         er == NVSDK_NGX_Result_Success && (npass == 1u || npass == 2u) &&
                         sk == 0u && !p2f && !p1f_here && !vr_c && !vr_wh && !nr16_on &&
                         ew == s.width && eh == s.height && !s.sr_ready)
@@ -29591,7 +30387,7 @@ void stream_poll()
                     // by the R372 post pass), so the grade can run on it exactly as
                     // it did on the native path. Without this the custom palette
                     // silently died the moment any pass took a sub-native scale.
-                    else if (!ensemble_here && mgpu::pfinish::active() && !rsd_here && pi + 1u >= npass &&
+                    else if (!pass1_only && !ensemble_here && mgpu::pfinish::active() && !rsd_here && pi + 1u >= npass &&
                              er == NVSDK_NGX_Result_Success &&
                              sk == 0u && !p2f && !p1f_here && !vr_c && !vr_wh && !nr16_on &&
                              ew == s.width && eh == s.height)
@@ -30046,17 +30842,61 @@ void stream_poll()
                     }
                 }
 
+                // Multi-pass cadence: this reuse frame ran pass 1 only. Keep its
+                // history warm but display the carried final-chain edit, exactly
+                // like the ordinary reuse branch below.
+                if (pass1_only)
+                {
+                    static unsigned p1_log_n = 0u;
+                    ++p1_log_n;
+                    if (p1_log_n == 1u || p1_log_n % 300u == 0u)
+                    {
+                        char rl[300];
+                        snprintf(rl, sizeof rl,
+                                 "[MGPU][NRPASS] pass1-only reuse frame f=%llu: passed=%u, pass1 every frame, pass2..%u every 2 frames, mv_el_p1=%.0f chain_el=%.0f exp_fg=%d",
+                                 f, s.passes, s.passes, (double)p1_mv_el, (double)mv_el, s.exp_fg ? 1 : 0);
+                        mgpu::diag::info(rl);
+                    }
+                    if (s.exp_fg)
+                    {
+                        // 实验fg: FG real frame is pass1's full-frame NR output,
+                        // not the carried/recomposed final-chain edit.
+                        s.nr_final = s.tex_out;
+                    }
+                    else
+                    {
+                        if (mvec_here && mgpu::reuse::active())
+                            (void)mgpu::reuse::save_motion(s.nl, s.tex_mvec_r[ii],
+                                                           s.mvec_scale_x, s.mvec_scale_y);
+                        ID3D12Resource *const reused = mgpu::reuse::compose(
+                            s.nl, ii, s.tex_in[ii],
+                            mvec_here ? s.tex_mvec_r[ii] : nullptr,
+                            s.mvec_scale_x, s.mvec_scale_y,
+                            depth_here ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0,
+                            gnow, mvec_here ? ((s.r338_f_ii[ii] == f) ? gnow : s.r338_f_ii[ii]) : 0ull);
+                        if (reused != nullptr) s.nr_final = reused;
+                        else s.nr_reuse_have_edit = false;
+                    }
+                }
                 // NRREUSE (NRCadence=3): the full NR frame captures its edit against
                 // the same-seal game colour; the next two frames reuse it.
-                if (final_pass_ok && (s.nr_cadence == 2u || s.nr_cadence == 3u) && !s.local_nr &&
+                else if (final_pass_ok && (s.nr_cadence == 2u || s.nr_cadence == 3u || s.nr_cadence == 4u || s.nr_cadence == 5u) && !s.local_nr &&
                     !vr_c && !vr_wh && s.p1f_mode == 0u && !s.p2r_on && s.p2f_mode == 0u &&
                     s.nr_final != nullptr && s.tex_in[ii] != nullptr && !mgpu::pwarp::active())
                 {
-                    ID3D12Resource *const reuse_disp = mgpu::reuse::capture(
-                        s.nl, s.tex_in[ii], s.nr_final,
-                        mvec_here ? s.tex_mvec_r[ii] : nullptr,
-                        s.mvec_scale_x, s.mvec_scale_y,
-                        depth_here ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0);
+                    const bool use_bidi = (s.nr_cadence == 2u && mgpu::bidi::active());
+                    ID3D12Resource *const reuse_disp = use_bidi
+                        ? mgpu::bidi::capture(
+                              s.nl, s.tex_in[ii], s.nr_final,
+                              mvec_here ? s.tex_mvec_r[ii] : nullptr,
+                              s.mvec_scale_x, s.mvec_scale_y,
+                              depth_here ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0, gnow)
+                        : mgpu::reuse::capture(
+                              s.nl, s.tex_in[ii], s.nr_final,
+                              mvec_here ? s.tex_mvec_r[ii] : nullptr,
+                              s.mvec_scale_x, s.mvec_scale_y,
+                              depth_here ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0,
+                              gnow, mvec_here ? ((s.r338_f_ii[ii] == f) ? gnow : s.r338_f_ii[ii]) : 0ull);
                     const bool captured = (reuse_disp != nullptr);
                     s.nr_reuse_have_edit = captured;
                     // F5 Spread: the full-NR frame's displayed picture is the
@@ -30066,9 +30906,53 @@ void stream_poll()
                     if (!captured && (s.nr_evals <= 4ull || s.nr_evals % 600ull == 0ull))
                         mgpu::diag::warn("[MGPU][NRREUSE] full NR frame did not capture an edit; reuse frames will show raw game colour until the next full NR.");
                 }
-                else if ((s.nr_cadence == 2u || s.nr_cadence == 3u) && !s.local_nr)
+                else if (s.nr_cadence == 1u && s.nr_cadence_cfg != 1u && mgpu::reuse::active() && mvec_here && s.tex_mvec_r[ii] != nullptr)
+                {
+                    // Temporary cadence1 frames do not dispatch the Prism shader;
+                    // refresh the shake meter from this frame's expanded real MV so
+                    // the scheduler can exit cadence1 when the shake calms down.
+                    mgpu::reuse::probe_shake(s.nl, s.tex_mvec_r[ii], s.mvec_scale_x, s.mvec_scale_y);
+                }
+                else if ((s.nr_cadence == 2u || s.nr_cadence == 3u || s.nr_cadence == 4u || s.nr_cadence == 5u) && !s.local_nr)
                 {
                     s.nr_reuse_have_edit = false;
+                }
+
+                // 实验fg: on the capture frame pass2 ran into tex_pong, but the frame
+                // handed to FG (and shown) must still be pass1's full-frame output.
+                if (s.exp_fg && !pass1_only && final_pass_ok && s.tex_out != nullptr)
+                    s.exp_fg_pong_valid = (s.tex_pong != nullptr);
+                // 实验fg: apply the pixel overlay on EVERY frame. On a capture
+                // frame tex_pong is fresh pass2; on a pass1-only frame it keeps
+                // the last pass2 capture as the static base. Using tex_out
+                // directly on alternate frames made static pixels alternate
+                // pass2/pass1 every frame, which showed up as whole-screen
+                // flicker.
+                if (s.exp_fg && final_pass_ok && s.tex_out != nullptr)
+                {
+                    s.nr_final = s.tex_out;
+                    bool overlay_ok = false;
+                    if (s.exp_fg_pong_valid && s.tex_pong != nullptr && s.tex_expfg != nullptr)
+                        overlay_ok = mgpu::reuse::overlay_pass(
+                            s.nl, s.tex_pong, s.tex_out,
+                            mvec_here ? s.tex_mvec_r[ii] : nullptr,
+                            depth_here ? s.tex_depth[ii] : nullptr,
+                            s.tex_expfg,
+                            s.mvec_scale_x, s.mvec_scale_y,
+                            s.depth_inverted != 0);
+                    if (overlay_ok) s.nr_final = s.tex_expfg;
+                    static unsigned exp_log_n = 0u;
+                    ++exp_log_n;
+                    if (exp_log_n == 1u || exp_log_n % 600u == 0u)
+                    {
+                        char el[340];
+                        snprintf(el, sizeof el,
+                                 "[MGPU][EXPFG] f=%llu fg-real-src=NR1-pass1-every-frame; pass1=every1 pass2=every2 passes=%u final-src=%s%s",
+                                 f, s.passes,
+                                 overlay_ok ? "pass1-over-pass2-mv-overlay" : "pass1 tex_out",
+                                 pass1_only ? " (pass1-only frame, pong base held)" : "");
+                        mgpu::diag::info(el);
+                    }
                 }
 
                 // PWARP: display the previous evaluation's edit on THIS frame's
@@ -30126,13 +31010,13 @@ void stream_poll()
                 // out). Both copies are the bridge's own pattern - a 64x4 box from a
                 // state this frame already established, and no wait anywhere. See the
                 // block comment over nrs_probe_init and NR_MODULE_SCALING section 12.
-                if (s.nrs_probe_enable && s.nrs_probe_ok2 && (f % 240ull) == 0ull)
+                if (!pass1_only && s.nrs_probe_enable && s.nrs_probe_ok2 && (f % 240ull) == 0ull)
                 {
                     nrs_probe_collect(s);
                     nrs_probe_issue(s, ii, s.nr_final);
                 }
 
-                if (!s.profile && !s.local_nr)
+                if (!pass1_only && !s.profile && !s.local_nr)
                 {
                 // P6.0: sample the LAST pass's output, not tex_out. With
                 // Passes=1 nr_final IS tex_out; with an even pass count it is
@@ -30218,9 +31102,18 @@ void stream_poll()
                     if (s.fg_last_eval_fi != 0ull && gnow > s.fg_last_eval_fi)
                         fg_el = gnow - s.fg_last_eval_fi;
                     if (fg_el > 64ull) fg_el = 64ull;
+                    const float fg_record_el = (s.nr_cadence_cfg == 1u) ? mv_el_frame : (float)fg_el;
+                    mgpu::fg::set_every1(s.nr_cadence_cfg == 1u);
+                    // Uniform 2-reuse cadence 3 composes nr_final every frame and
+                    // hands a pair to FG on every frame just like every-1. Its
+                    // half-interval late-drop skipped 4047 of 22152 generated
+                    // frames on Pino and held output to 1.82x instead of 2x, so
+                    // keep the Prism 2.4 pacing there too. Held-frame cadences
+                    // (2/4/5) hand off far fewer pairs and keep the late-drop.
+                    mgpu::fg::set_late_drop(s.nr_cadence_cfg != 1u && s.nr_cadence_cfg != 3u);
                     if (mgpu::fg::record(s.nl, s.nr_final, fg_vectors,
                                          depth_here ? s.tex_depth[ii] : nullptr,
-                                         (float)fg_el, gnow))
+                                         fg_record_el, gnow))
                         s.fg_last_eval_fi = gnow;
                     if (mgpu::xess::cfg_enabled())
                     {
@@ -30237,9 +31130,26 @@ void stream_poll()
                             if (s.xess_last_eval_fi != 0ull && gnow > s.xess_last_eval_fi)
                                 xess_el = gnow - s.xess_last_eval_fi;
                             if (xess_el > 64ull) xess_el = 64ull;
-                            if (mgpu::xess::record(s.nl, s.tex_mvec_r[ii], s.tex_depth[ii],
-                                                   (float)xess_el, gnow))
-                                s.xess_last_eval_fi = gnow;
+                            bool xok = false;
+                            if (mgpu::fgpair::active())
+                            {
+                                // Validated optical flow replaces the title's raw MV
+                                // (Silver's candidate never passed R258 and NR uses flow).
+                                barrier(s.nl, s.nr_final, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                ID3D12Resource *xflow = mgpu::fgpair::record(
+                                    s.nl, s.nr_final, (unsigned)(gnow & 3ull), nullptr,
+                                    (float)xess_el, 0.0f, 0.0f, nullptr);
+                                barrier(s.nl, s.nr_final, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                if (xflow != nullptr)
+                                    xok = mgpu::xess::record_flow(s.nl, xflow, s.tex_depth[ii],
+                                                                  gnow, s.slot_qpc_submit[slot]);
+                            }
+                            if (!xok)
+                                xok = mgpu::xess::record(s.nl, s.tex_mvec_r[ii], s.tex_depth[ii],
+                                                         (float)xess_el, gnow, s.slot_qpc_submit[slot]);
+                            if (xok) s.xess_last_eval_fi = gnow;
                         }
                     }
                     if (s.native_last_bound == gnow)
@@ -30321,7 +31231,37 @@ void stream_poll()
                     if (mv_elapsed > 64ull) mv_elapsed = 64ull;
 
                     bool depth_lane = false, mvec_lane = false;
-                    if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
+                    unsigned r338_slot = slot; unsigned long long r338_f = f;
+                    if (use_cq)
+                    {
+                        // Keep the tag of the vector actually prefetched. Overwriting it
+                        // with f made a stale prefetch look paired and fed the wrong MV.
+                        r338_slot = s.r338_slot_ii[ii]; r338_f = s.r338_f_ii[ii];
+                    }
+                    else
+                    {
+                        r338_mvec_source(s, slot, f, r338_slot, r338_f);
+                        s.r338_slot_ii[ii] = r338_slot; s.r338_f_ii[ii] = r338_f;
+                    }
+                    if (use_cq)
+                    {
+                        // Reuse frames were still doing the full inline depth/MVec/colour
+                        // unpack on the direct queue (~15 ms). The copy queue already has
+                        // the prefetched frame; only lane state transitions remain here.
+                        depth_lane = (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
+                                      s.depth_bytes != 0 &&
+                                      (s.seal_valid_on == 0u || s.cq_depth_ok[ii] != 0u));
+                        mvec_lane = (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
+                                     s.mvec_bytes2 != 0 &&
+                                     (s.seal_valid_on == 0u || s.cq_mvec_ok[ii] != 0u));
+                        if (depth_lane)
+                            barrier(s.nl, s.tex_depth[ii], D3D12_RESOURCE_STATE_COMMON,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        if (mvec_lane)
+                            barrier(s.nl, s.tex_mvec_r[ii], D3D12_RESOURCE_STATE_COMMON,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
+                    else if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
                         s.depth_bytes != 0 && r331_depth_in_slot(s, slot, f))
                     {
                         D3D12_TEXTURE_COPY_LOCATION dsu{}, ddu{};
@@ -30340,10 +31280,7 @@ void stream_poll()
                         depth_lane = true;
                     }
 
-                    unsigned r338_slot = slot; unsigned long long r338_f = f;
-                    r338_mvec_source(s, slot, f, r338_slot, r338_f);
-                    s.r338_slot_ii[ii] = r338_slot; s.r338_f_ii[ii] = r338_f;
-                    if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
+                    if (!use_cq && s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                         s.mvec_bytes2 != 0 && r331_mvec_in_slot(s, r338_slot, r338_f))
                     {
                         D3D12_TEXTURE_COPY_LOCATION msu{}, mdu{};
@@ -30367,14 +31304,23 @@ void stream_poll()
                     // F5 ComposeMotion: bank this reuse frame's real MV before
                     // composing its detail, so the next full NR evaluate gets
                     // the accumulated vectors instead of one multiplied MV.
-                    if (mvec_lane && mgpu::reuse::active())
+                    if (mvec_lane && mgpu::reuse::active() &&
+                        !(s.nr_cadence == 2u && mgpu::bidi::active()))
                         (void)mgpu::reuse::save_motion(s.nl, s.tex_mvec_r[ii],
                                                        s.mvec_scale_x, s.mvec_scale_y);
-                    ID3D12Resource *const reused = mgpu::reuse::compose(
-                        s.nl, ii, s.tex_in[ii],
-                        mvec_lane ? s.tex_mvec_r[ii] : nullptr,
-                        s.mvec_scale_x, s.mvec_scale_y,
-                        depth_lane ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0);
+                    const bool use_bidi_compose = (s.nr_cadence == 2u && mgpu::bidi::active());
+                    ID3D12Resource *const reused = use_bidi_compose
+                        ? mgpu::bidi::compose(
+                              s.nl, s.tex_in[ii],
+                              mvec_lane ? s.tex_mvec_r[ii] : nullptr,
+                              s.mvec_scale_x, s.mvec_scale_y,
+                              depth_lane ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0, gnow)
+                        : mgpu::reuse::compose(
+                              s.nl, ii, s.tex_in[ii],
+                              mvec_lane ? s.tex_mvec_r[ii] : nullptr,
+                              s.mvec_scale_x, s.mvec_scale_y,
+                              depth_lane ? s.tex_depth[ii] : nullptr, s.depth_inverted != 0,
+                              gnow, mvec_lane ? ((r338_f == f) ? gnow : r338_f) : 0ull);
                     if (reused != nullptr)
                     {
                         s.nr_final = reused;
@@ -30393,9 +31339,24 @@ void stream_poll()
                                 if (s.xess_last_eval_fi != 0ull && gnow > s.xess_last_eval_fi)
                                     xess_el = gnow - s.xess_last_eval_fi;
                                 if (xess_el > 64ull) xess_el = 64ull;
-                                if (mgpu::xess::record(s.nl, s.tex_mvec_r[ii], s.tex_depth[ii],
-                                                       (float)xess_el, gnow))
-                                    s.xess_last_eval_fi = gnow;
+                                bool xok = false;
+                                if (mgpu::fgpair::active())
+                                {
+                                    barrier(s.nl, s.nr_final, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                    ID3D12Resource *xflow = mgpu::fgpair::record(
+                                        s.nl, s.nr_final, (unsigned)(gnow & 3ull), nullptr,
+                                        (float)xess_el, 0.0f, 0.0f, nullptr);
+                                    barrier(s.nl, s.nr_final, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                    if (xflow != nullptr)
+                                        xok = mgpu::xess::record_flow(s.nl, xflow, s.tex_depth[ii],
+                                                                      gnow, s.slot_qpc_submit[slot]);
+                                }
+                                if (!xok)
+                                    xok = mgpu::xess::record(s.nl, s.tex_mvec_r[ii], s.tex_depth[ii],
+                                                             (float)xess_el, gnow, s.slot_qpc_submit[slot]);
+                                if (xok) s.xess_last_eval_fi = gnow;
                             }
                         }
                     }
@@ -30453,7 +31414,25 @@ void stream_poll()
                     if (fg_elapsed > 64ull) fg_elapsed = 64ull;
 
                     bool depth_lane = false, mvec_lane = false;
-                    if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
+                    // CopyQueue path: color/depth/mvec were submitted on the GPU1 COPY
+                    // queue by stream_cq_submit() (GPU-gated on the game's fence), so
+                    // the direct queue only does state transitions here. Before this,
+                    // the neural-OFF block re-copied depth/mvec inline and the blocking
+                    // poll kept the 3D engine idle ~33% of every Present cycle.
+                    if (use_cq)
+                    {
+                        depth_lane = (s.tex_depth[ii] != nullptr && s.depth_bytes != 0 &&
+                                      (s.seal_valid_on == 0u || s.cq_depth_ok[ii] != 0u));
+                        mvec_lane  = (s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 &&
+                                      (s.seal_valid_on == 0u || s.cq_mvec_ok[ii] != 0u));
+                        if (depth_lane)
+                            barrier(s.nl, s.tex_depth[ii], D3D12_RESOURCE_STATE_COMMON,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        if (mvec_lane)
+                            barrier(s.nl, s.tex_mvec_r[ii], D3D12_RESOURCE_STATE_COMMON,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
+                    else if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
                         s.depth_bytes != 0 && r331_depth_in_slot(s, slot, f))
                     {
                         D3D12_TEXTURE_COPY_LOCATION dsu{}, ddu{};
@@ -30475,7 +31454,7 @@ void stream_poll()
                     unsigned r338_slot = slot; unsigned long long r338_f = f;
                     r338_mvec_source(s, slot, f, r338_slot, r338_f);
                     s.r338_slot_ii[ii] = r338_slot; s.r338_f_ii[ii] = r338_f;
-                    if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
+                    if (!use_cq && s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                         s.mvec_bytes2 != 0 && r331_mvec_in_slot(s, r338_slot, r338_f))
                     {
                         D3D12_TEXTURE_COPY_LOCATION msu{}, mdu{};
@@ -30519,17 +31498,45 @@ void stream_poll()
                     {
                         if (mgpu::xess::cfg_enabled() &&
                             mgpu::xess::record(s.nl, s.tex_mvec_r[ii], s.tex_depth[ii],
-                                               (float)mv_elapsed, gnow))
+                                               (float)mv_elapsed, gnow, s.slot_qpc_submit[slot]))
                             s.xess_last_eval_fi = gnow;
                     }
                     if (depth_lane)
                         barrier(s.nl, s.tex_depth[ii], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_COPY_DEST);
+                                use_cq ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST);
                     if (mvec_lane)
                         barrier(s.nl, s.tex_mvec_r[ii], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_COPY_DEST);
+                                use_cq ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST);
                 }
                 s.tex_in_show = s.tex_in[ii];
+            }
+
+            // [OURS] AsyncNR: publish this frame's final NR picture into the
+            // ping-pong snapshot that this NR command list is about to submit.
+            // Present reads the OTHER slot (the last completed frame), so the
+            // two never touch the same texture while NR is still in flight.
+            if (s.async_nr && copy_in && s.nr_final != nullptr &&
+                s.tex_async[0] != nullptr && s.tex_async[1] != nullptr &&
+                s.nr_final != s.tex_in[0] && s.nr_final != s.tex_in[1])
+            {
+                const unsigned as = s.async_pub_next & 1u;
+                ID3D12Resource *const adst = s.tex_async[as];
+                if (s.nr_final != adst)
+                {
+                    barrier(s.nl, s.nr_final, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    barrier(s.nl, adst, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_COPY_DEST);
+                    s.nl->CopyResource(adst, s.nr_final);
+                    barrier(s.nl, adst, D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON);
+                    barrier(s.nl, s.nr_final, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    s.async_pending_slot = as;
+                    s.async_pending_valid = true;
+                    ++s.async_pub_next;
+                    ++s.async_pub_n;
+                }
             }
 
             // Resolve after every mark is written, never before: the resolve
@@ -30541,6 +31548,7 @@ void stream_poll()
 
             h = s.nl->Close();
         }
+        bool deferred_this = false;
         if (SUCCEEDED(h))
         {
             // R26. A QUEUE wait, not a list command, and it must be issued
@@ -30577,19 +31585,10 @@ void stream_poll()
             if (SUCCEEDED(h))
             {
                 s.nf->SetEventOnCompletion(s.nf_value, s.nev);
-                // DEFECT E. THE ONLY BLOCKING CALL IN THIS FUNCTION, AND IT
-                // RUNS WITH THE MUTEX RELEASED. What the game thread does while
-                // we are here is exactly what it should be free to do: record
-                // its copies, signal its own fence, advance `produced`. None of
-                // that touches the bridge-side objects this loop is using
-                // (s.nl, s.nq, s.nev are bridge thread only), and the seal for
-                // this frame was copied into s.nseal by the GPU before the wait
-                // can clear - so nothing read after re-acquiring is stale.
-                //
-                // If the producer laps us while we are unlocked, that is the
-                // overrun condition and the check at the top of the next
-                // iteration names it. Being lapped is a fact about our speed;
-                // blocking the game to avoid it never was.
+                // Wait for GPU 1 here, exactly like Prism 2.4.  The fork's R510
+                // deferred wait moved this wait into the next stream_poll and
+                // produced a periodic cadence stutter (first seen in every-1;
+                // no cadence needs it).  Keep the fence wait synchronous.
                 DWORD wr;
                 if (s.ll_on != 0u && run_nr && use_cq && s.cq != nullptr)
                     wr = r343_wait_and_latch(s, lk, f);   // R343: the same wait, with the next frame's copy latched near its end
@@ -30600,6 +31599,13 @@ void stream_poll()
                     lk.lock();
                 }
                 if (mgpu::t119::perf_active()) mgpu::perf::job_done();   // R300e1
+                if (wr == WAIT_OBJECT_0 && s.async_nr && s.async_pending_valid)
+                {
+                    s.async_show_slot = s.async_pending_slot;
+                    s.async_show_valid = true;
+                    s.async_pending_valid = false;
+                    ++s.async_show_n;
+                }
                 if (wr != WAIT_OBJECT_0)
                 {
                     h = E_FAIL;
@@ -30617,15 +31623,15 @@ void stream_poll()
                 }
             }
         }
-        if (FAILED(h)) { if (mgpu::t119::perf_active()) mgpu::perf::job_abort(); s.consumed = f; continue; }   // R300e1
+        if (FAILED(h)) { if (s.async_nr) s.async_pending_valid = false; if (mgpu::t119::perf_active()) mgpu::perf::job_abort(); s.consumed = f; continue; }   // R300e1
 
         // Count only completed neural-work frames. Held cadence frames still advance consumed,
         // but must not inflate the neural evaluation FPS shown by either panel.
         if (run_nr) ++s.nr_evaluated;
         // D1: one checker, two callers. See seal_consume.
-        seal_consume(s, f, slot, run_nr, use_cq, ii);
+        if (!deferred_this) seal_consume(s, f, slot, run_nr, use_cq, ii);
         s.consumed = f;
-        if (mgpu::t119::perf_active()) { mgpu::perf::job_end(s.produced); mgpu::perf::periodic(s.consumed); }   // R300e1
+        if (!deferred_this && mgpu::t119::perf_active()) { mgpu::perf::job_end(s.produced); mgpu::perf::periodic(s.consumed); }   // R300e1
     }
 
     // ---- summary, once, after the producer has stopped and drained ----

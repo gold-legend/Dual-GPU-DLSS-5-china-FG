@@ -1684,7 +1684,7 @@ struct OvSet
     bool enabled = false, split = false, armed = false;
     int look = 0, modelStyle = 0, passes = 1, cadence = 1, gradeSlot = 0, fpsCap = 0;
     float intensity = 1.0f, guard = 1.0f, faceMask = 0.30f, nrs = 0.75f, nrsCap = 1.0f, splitPos = 0.5f;
-    bool nrsOn = false, anime = false;
+    bool nrsOn = false, anime = false, expFg = false;
     unsigned outW = 0, outH = 0, netW = 0, netH = 0;
     prism::GradeValues grade[prism::kGradeSlots];
 };
@@ -1755,7 +1755,8 @@ void ReadSet(OvSet &s)
     s.modelStyle = std::clamp(int(st.style + 0.5f), 0, 2);
     s.passes = int(st.passes);
     s.cadence = int(st.nr_cadence);
-    s.fpsCap = mgpu::t119::frame_cap();
+    s.expFg = st.exp_fg;
+    s.fpsCap = mgpu::t119::frame_cap_manual();
     s.nrsOn = st.nrs_on;
     // The old global row is a master for the new per-pass scales. Mirror pass 1
     // so an edit cannot snap back while NRScale1/2/3 override the legacy value.
@@ -1842,7 +1843,8 @@ void ApplySet(const OvSet &s)
         mgpu::gpu1::ui_set_face_mask_strength(s.faceMask);
     if (int(st.passes) != s.passes) mgpu::gpu1::ui_set_passes(unsigned(s.passes));
     if (int(st.nr_cadence) != s.cadence) mgpu::gpu1::ui_set_cadence(unsigned(s.cadence));
-    if (mgpu::t119::frame_cap() != s.fpsCap)
+    if (st.exp_fg != s.expFg) mgpu::gpu1::ui_set_exp_fg(s.expFg);
+    if (mgpu::t119::frame_cap_manual() != s.fpsCap)
     {
         mgpu::t119::set_frame_cap(s.fpsCap);
         (void)mgpu::gpu1::ui_ini_write("FrameCap", s.fpsCap);
@@ -2149,9 +2151,9 @@ std::wstring RowHelp(int r, const OvSet &s, int option)
     case kModelStyle:
         return L"原版 MGPU 的 A／B／C 模型风格，分别对应 DLSSNR.Style 0／1／2。选择后实时生效，并保留到下次启动。";
     case kPasses:
-        return L"网络在自己的结果上再跑几遍，效果更强，开销随遍数增加。三遍各自使用独立的网络、工作分辨率和融合历史。";
+        return L"网络在自己的结果上再跑几遍，效果更强，开销随遍数增加。三遍各自使用独立的网络、工作分辨率和融合历史；仅在三遍 NR 且 NR 周期为每2帧时，第1遍每帧运行，第2、3遍每2帧运行，复用帧仍显示上一份 NR 改动。";
     case kCadence:
-        return L"NR 运行周期。每1帧：每帧都完整跑 DLSS-NR，画面最稳、开销最高。每2帧：1 帧完整跑 NR，下一帧直接用当前游戏原画叠加沿真实运动向量搬运的上一份 NR 改动，中间只间隔 1 帧，拖影应比每3帧更轻，约省 1/2 网络计算。每3帧（F5 式帧复用）：1 帧完整跑 NR，随后 2 帧复用上一份改动，约省 2/3 网络计算，但拖影更明显。切换实时生效，写入 ini。";
+        return L"NR 运行周期。每1帧：每帧都完整跑 DLSS-NR，画面最稳、开销最高。每2帧：1 帧完整跑 NR，下一帧直接用当前游戏原画叠加沿真实运动向量搬运的上一份 NR 改动，中间只间隔 1 帧，约省 1/2 网络计算。切换实时生效，写入 ini。";
     case kNetScale:
         return L"全局网络分辨率主控，30% 到 100%。调整后同步到当前所有遍；需要不同尺寸时，再使用下方的 P1／P2／P3 独立分辨率。";
     case kGuard:
@@ -2687,14 +2689,16 @@ void DrawPanel(UINT bw, UINT bh, float dt)
             break;
         }
         case kCadence: {
-            const int cur = n.cadence == 2 ? 1 : (n.cadence == 3 ? 2 : 0);
-            clicked = Segments(r, cx1 - U(220), sy, cx1, sh, {L"每1帧", L"每2帧", L"每3帧"}, cur, 2, 0, &hover, dt, true);
+            // Simple user-facing modes: 每1帧 = every-frame full NR (NRCadence=1);
+            // 每2帧 = uniform 2-reuse cadence3 (capture every 3 consumed frames).
+            const int cur = n.cadence == 3 ? 1 : 0;
+            clicked = Segments(r, cx1 - U(240), sy, cx1, sh, {L"每1帧全量NR", L"每2帧"}, cur, 2, 0, &hover, dt, true);
             int want = clicked;
-            if (keyStep) want = (cur + (step > 0 ? 1 : 2)) % 3;
-            if (focused && in.enter) want = (cur + 1) % 3;
+            if (keyStep) want = ((cur + step) % 2 + 2) % 2;
+            if (focused && in.enter) want = (cur + 1) % 2;
             if (want >= 0)
             {
-                const int nv = want == 0 ? 1 : (want == 1 ? 2 : 3);
+                const int nv = want == 1 ? 3 : 1;
                 if (n.cadence != nv)
                 {
                     n.cadence = nv;

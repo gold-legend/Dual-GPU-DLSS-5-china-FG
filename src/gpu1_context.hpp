@@ -487,6 +487,7 @@ unsigned other_instances_of_this_exe(unsigned long *first_pid);
 struct ui_state
 {
     bool armed = false, summarised = false, neural = false, nr_ok = false;
+    bool exp_fg = false;   // ExperimentalFG: pass1 every frame -> FG real frame; pass2 every 2 frames
     bool profile = false;
     // P7.4: 0 = neural output, 1 = the frame handed TO the model, 2 = split
     // (left half input, right half output, the same frame).
@@ -739,10 +740,12 @@ void ui_set_mvec_value(int which, float v);
 // Turn the neural stage off without tearing it down - the handles stay alive so
 // it can come back without a 400 ms CreateFeature stall.
 void ui_set_neural(bool on);
+void ui_set_exp_fg(bool on);
 
 // The present worker must bypass FG's sole-presenter handoff while NR is off.
 // Otherwise FG waits for neural submissions that intentionally no longer exist.
 bool stream_neural_enabled();
+bool exp_fg_enabled();
 
 // P7.4. The present mode, live: 0 neural output, 1 the frame handed TO the
 // model, 2 SPLIT - both halves of the SAME frame side by side, input left,

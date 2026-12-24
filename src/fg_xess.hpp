@@ -54,7 +54,17 @@ uint32_t frames_per_present();
 // whose MV size differs from the armed XeSS MV size is rejected instead of
 // rebuilding the proxy ring mid-run (which hung GPU 1).
 bool record(ID3D12GraphicsCommandList *cl, ID3D12Resource *mvec,
-            ID3D12Resource *depth, float mv_el, uint64_t game_frame);
+            ID3D12Resource *depth, float mv_el, uint64_t game_frame,
+            uint64_t src_qpc_submit = 0);
+
+// Records a validated optical-flow field (PairFlow) as XeSS's motion source.
+// flow is full-output-resolution RG16F current->previous displacement in output
+// pixels, in NON_PIXEL_SHADER_RESOURCE. It is resampled into the existing
+// armed-size proxy MV (never rebuilding the proxy ring) and tagged with
+// motionVectorScale=1, independent of the title's unverified game MV unit/sign.
+bool record_flow(ID3D12GraphicsCommandList *cl, ID3D12Resource *flow,
+                 ID3D12Resource *depth, uint64_t game_frame,
+                 uint64_t src_qpc_submit = 0);
 
 // Called in present_frame before the present command list is closed. Tags the
 // MV/depth proxies and frame constants. Returns true when a tagged frame is
@@ -75,4 +85,8 @@ void shutdown();
 
 // Resets interpolation history (e.g. after a chain resize).
 void notify_resize();
+
+// Neural stage toggled: its throughput changed, so drop the auto cap target
+// and let the continuity detector re-seed from the new tagged-present rate.
+void reset_auto_cap();
 }

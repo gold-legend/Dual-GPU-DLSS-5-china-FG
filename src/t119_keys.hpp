@@ -45,7 +45,12 @@ namespace mgpu::t119
     bool panel_auto_height();    // PanelAutoHeight=1         UI4K1
     bool panel_stats();          // PanelStats=1              R300l + derived readouts
     bool panel_persist();        // PanelPersist=1            T1.17-PERSIST
-    bool frame_cap_present();    // a FrameCap line exists    T1.1
-    int  frame_cap();            // its value (0 = off)
-    void set_frame_cap(int v);   // the panel's live value
+    bool frame_cap_present();    // a FrameCap / FrameCapAuto line exists    T1.1
+    bool frame_cap_auto();       // FrameCapAuto=1: continuity-only auto source cap
+    int  frame_cap();            // effective value (auto target when auto is on, else manual; 0 = off)
+    int  frame_cap_manual();     // the manual FrameCap value only (auto never writes it)
+    void set_frame_cap(int v);   // the panel's live manual value
+    int  auto_frame_cap();       // current auto target (0 = uncapped)
+    void set_auto_frame_cap(int v); // fg_xess publishes the auto target here
+    void set_auto_frame_cap_enabled(bool on); // neural stage / mult>=2 gate (2RadeonNR NrAutoFrameLimitActive)
 }

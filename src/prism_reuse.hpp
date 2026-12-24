@@ -12,6 +12,10 @@ namespace mgpu::reuse
 {
 bool arm(ID3D12Device *dev, unsigned width, unsigned height, DXGI_FORMAT fmt);
 bool active();
+// Prism carry in optical-flow mode (PrismCarry=1, PrismRealMV=0) does not read
+// the game's transported motion vectors; reuse frames must not fall back to a
+// full NR evaluation just because one frame's MV transport is missing.
+bool uses_flow_carry();
 
 // F5 quality parameters (defaults match OptiScaler F5 0.1.30). Read once at startup.
 void configure(float depth_tol, float clip_gamma, float clip_falloff, float sigma_floor,
@@ -32,7 +36,8 @@ void set_cadence(unsigned cadence);
 ID3D12Resource *capture(ID3D12GraphicsCommandList *cl, ID3D12Resource *base,
                         ID3D12Resource *neural, ID3D12Resource *motion,
                         float motion_scale_x, float motion_scale_y,
-                        ID3D12Resource *depth, bool depth_inverted);
+                        ID3D12Resource *depth, bool depth_inverted,
+                        unsigned long long base_frame = 0, unsigned long long mv_frame = 0);
 
 // Reuse frame: warp the stored detail onto the current base with the current
 // frame's real motion vectors, depth and colour gating. Returns an owned texture
@@ -40,7 +45,8 @@ ID3D12Resource *capture(ID3D12GraphicsCommandList *cl, ID3D12Resource *base,
 ID3D12Resource *compose(ID3D12GraphicsCommandList *cl, unsigned parity,
                         ID3D12Resource *base, ID3D12Resource *motion,
                         float motion_scale_x, float motion_scale_y,
-                        ID3D12Resource *depth, bool depth_inverted);
+                        ID3D12Resource *depth, bool depth_inverted,
+                        unsigned long long base_frame = 0, unsigned long long mv_frame = 0);
 
 // F5 ComposeMotion: save/accumulate this reuse frame's MV so the next full NR
 // evaluate can hand the model real motion accumulated across the skipped
@@ -50,11 +56,30 @@ ID3D12Resource *save_motion(ID3D12GraphicsCommandList *cl, ID3D12Resource *motio
 ID3D12Resource *compose_motion(ID3D12GraphicsCommandList *cl, ID3D12Resource *motion,
                                float motion_scale_x, float motion_scale_y);
 
+// ExperimentalFG pixel overlay: put pass1 (top, every-frame) on top of pass2
+// (bottom, every-2-frame) using a motion-vector + depth-edge mask. Moving and
+// depth-edge pixels take top; static pixels keep bottom. out is a separate UAV
+// texture; bottom/top are restored to UNORDERED_ACCESS on return.
+bool overlay_pass(ID3D12GraphicsCommandList *cl, ID3D12Resource *bottom, ID3D12Resource *top,
+                  ID3D12Resource *motion, ID3D12Resource *depth, ID3D12Resource *out,
+                  float motion_scale_x, float motion_scale_y, bool depth_inverted);
+// Number of game-frame motion vectors summed by the last compose_motion()
+// (saved reuse frames + the capture frame). Used to scale the accumulated
+// texture up when a transport skip means elapsed > accumulated frames.
+unsigned compose_motion_frames();
+
 // F5 MotionGuard: true while reuse must stand down and the scheduler should run
 // full NR on this frame. Polls the GPU dropped-detail read-back without blocking;
 // call once per eligible consumed frame.
 bool motion_hold();
 float motion_dropped();
+// Average clipped real-MV length (pixels/frame) of the last Prism dispatch,
+// polled without blocking. Used by the large-shake temporary cadence1 scheduler.
+float motion_shake_px();
+// Lightweight full-frame MV reduction, called only during temporary cadence1
+// because that path does not dispatch the Prism shader. motion is read as SRV.
+void probe_shake(ID3D12GraphicsCommandList *cl, ID3D12Resource *motion,
+                 float motion_scale_x, float motion_scale_y);
 
 void invalidate();
 void release();

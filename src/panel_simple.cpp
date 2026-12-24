@@ -1361,19 +1361,33 @@ namespace mgpu::psimple
         }
 
         // 遍数: 1 | 2 | 3   (MAX_PASSES is 4 at runtime; 3 is the owner's target)
+        // 每2帧模式只显示 1 遍：该档位是固定单遍复用，2/3 遍按钮不显示。
         {
             row_label("遍数", "passes");
             static const char *ps[3] = { "1", "2", "3" };
-            int cur = (int)st.passes - 1;
-            if (cur < 0) cur = 0;
-            if (cur > 2) cur = 2;
-            if (segments("pf.passes", ps, 3, cur, ctrl_w * 0.5f))
-                mgpu::gpu1::ui_set_passes((unsigned)(cur + 1));
+            if (st.nr_cadence == 2u)
+            {
+                static const char *p1[1] = { "1" };
+                int cur1 = 0;
+                if (segments("pf.passes", p1, 1, cur1, ctrl_w * 0.5f))
+                    mgpu::gpu1::ui_set_passes(1u);
+            }
+            else
+            {
+                int cur = (int)st.passes - 1;
+                if (cur < 0) cur = 0;
+                if (cur > 2) cur = 2;
+                if (segments("pf.passes", ps, 3, cur, ctrl_w * 0.5f))
+                    mgpu::gpu1::ui_set_passes((unsigned)(cur + 1));
+            }
         }
 
         // 0.5.1 per-pass rows (R356/R364): every RUNNING pass gets its own network
         // (Light-FP8 / Full-FP8) and resolution (Residual Neural / Native) pair.
-        for (unsigned i = 0; i < st.passes && i < 3u; ++i)
+        const unsigned shown_passes = (st.nr_cadence == 2u)
+                                          ? 1u
+                                          : ((st.passes < 3u) ? st.passes : 3u);
+        for (unsigned i = 0; i < shown_passes; ++i)
         {
             char lbl[40];
             snprintf(lbl, sizeof lbl, "P%u 网络", i + 1u);
@@ -1384,20 +1398,20 @@ namespace mgpu::psimple
             ps_res(i);
         }
 
-        // 节奏: run the network every 1, 2 or 4 frames, independently of Passes.
+        // 节奏: two independent frame modes; each button keeps a fixed
+        // position and reflects the selected mode, never the transient
+        // runtime cadence used by automatic fallback. 每2帧 = uniform 2-reuse cadence3.
         {
             row_label("节奏", "cadence");
-            static const char *cs[3] = {};
-            if (cs[0] == nullptr)
-            {
-                cs[0] = T_("每 1 帧", "every 1"); cs[1] = T_("每 2 帧", "every 2"); cs[2] = T_("每 4 帧", "every 4");
-            }
-            int cur = st.nr_cadence == 4 ? 2 : st.nr_cadence == 2 ? 1 : 0;
-            if (segments("pf.cadence", cs, 3, cur, ctrl_w))
-            {
-                const unsigned v = cur == 2 ? 4u : cur == 1 ? 2u : 1u;
-                mgpu::gpu1::ui_set_cadence(v);
-            }
+            const bool first_clicked = ImGui::RadioButton(
+                T_("每1帧##pf.cadence1", "1f##pf.cadence1"),
+                st.nr_cadence == 1);
+            ImGui::SameLine();
+            const bool third_clicked = ImGui::RadioButton(
+                T_("每2帧##pf.cadence2", "2f##pf.cadence2"),
+                st.nr_cadence == 2);
+            if (first_clicked) mgpu::gpu1::ui_set_cadence(1u);
+            else if (third_clicked) mgpu::gpu1::ui_set_cadence(2u);
         }
 
         // 网络分辨率: the NRS scale slider, 0.30..1.00, live (needs NRScale= in mgpu.ini).

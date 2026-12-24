@@ -24,15 +24,29 @@
 //
 // *_direct always writes now; the queue's worker uses them.
 #include <reshade.hpp>
+#include <windows.h>
+#include <cstdio>
 
 #include "diag.hpp"
 #include "log_queue.hpp"
 
 namespace mgpu::diag
 {
-void info_direct (const char *line) { reshade::log::message(reshade::log::level::info, line); }
-void warn_direct (const char *line) { reshade::log::message(reshade::log::level::warning, line); }
-void error_direct(const char *line) { reshade::log::message(reshade::log::level::error, line); }
+static void file_log(const char *line)
+{
+    // Fallback direct log while ReShade.log stays empty for this instance.
+    if(!line) return;
+    FILE *f=nullptr;
+    if(fopen_s(&f,"C:\\Users\\win11\\Doubao\\chats\\2026-12-18\\new-chat\\mgpu_direct.log","a")==0 && f)
+    {
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        fprintf(f,"%02u:%02u:%02u.%03u | %s\n",(unsigned)st.wHour,(unsigned)st.wMinute,(unsigned)st.wSecond,(unsigned)st.wMilliseconds,line);
+        fclose(f);
+    }
+}
+void info_direct (const char *line) { reshade::log::message(reshade::log::level::info, line); file_log(line); }
+void warn_direct (const char *line) { reshade::log::message(reshade::log::level::warning, line); file_log(line); }
+void error_direct(const char *line) { reshade::log::message(reshade::log::level::error, line); file_log(line); }
 
 void info(const char *line)
 {

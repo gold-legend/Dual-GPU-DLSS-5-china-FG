@@ -35,6 +35,7 @@
 // files agree on the DXGI surface level.
 #include <dxgi1_4.h>
 #include <atomic>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
@@ -42,6 +43,7 @@
 #include "adapter.hpp"
 #include "diag.hpp"
 #include "gpu1_context.hpp"
+#include "fg_xess.hpp"   // XeSS standalone window: clicks pass through to the game underneath
 #include "fg_gpu1.hpp"   // R341
 #include "panel_simple.hpp"   // the simple-panel hotkey below
 #include "poverlay.hpp"       // Prism panel visibility for neural-window input routing
@@ -165,7 +167,8 @@ namespace
             // the game - the "mouse dead while looking at the neural picture"
             // failure. Return HTCLIENT so the click is consumed by us without
             // activating the bridge window.
-            if (!mgpu::poverlay::panel_open() && mgpu::gpu1::dcomp_overlay_mode())
+            if (!mgpu::poverlay::panel_open() &&
+                (mgpu::gpu1::dcomp_overlay_mode() || mgpu::xess::cfg_enabled()))
                 return HTTRANSPARENT;
             return DefWindowProcW(hWnd, msg, wParam, lParam);
         case WM_MOUSEACTIVATE:
@@ -173,7 +176,8 @@ namespace
             // this window; it belongs to the game underneath. Open: let the
             // click activate Prism so its mouse controls work even when the
             // hotkey was pressed while another window had focus.
-            if (!mgpu::poverlay::panel_open() && !mgpu::gpu1::dcomp_overlay_mode())
+            if (!mgpu::poverlay::panel_open() &&
+                (!mgpu::gpu1::dcomp_overlay_mode() || mgpu::xess::cfg_enabled()))
                 return MA_NOACTIVATE;
             return MA_ACTIVATE;
         case WM_CLOSE:
@@ -269,14 +273,15 @@ namespace
             // desktop/Explorer and take foreground away from the game.
             LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             LONG_PTR want = ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-            if (mgpu::gpu1::dcomp_overlay_mode()) want |= WS_EX_TRANSPARENT;
-            else                                  want &= ~WS_EX_TRANSPARENT;
+            const bool ghost_style = mgpu::gpu1::dcomp_overlay_mode() || mgpu::xess::cfg_enabled();
+            if (ghost_style) want |= WS_EX_TRANSPARENT;
+            else             want &= ~WS_EX_TRANSPARENT;
             if (ex != want)
             {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
                 SetWindowPos(hwnd, external ? HWND_NOTOPMOST : HWND_TOPMOST,
                              0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-                mgpu::diag::info(mgpu::gpu1::dcomp_overlay_mode()
+                mgpu::diag::info((mgpu::gpu1::dcomp_overlay_mode() || mgpu::xess::cfg_enabled())
                     ? "[MGPU][NEURAL-INPUT] Prism closed: enforced click-through/NOACTIVATE on the neural window."
                     : "[MGPU][NEURAL-INPUT] Prism closed: enforced NOACTIVATE click-consuming window (no pass-through to desktop).");
             }
@@ -289,7 +294,7 @@ namespace
             // panel if focus was elsewhere. Closed: ghost mode stays
             // click-through; separate-window mode stays click-consuming but
             // NOACTIVATE so the game keeps keyboard/mouse focus.
-            const bool ghost = mgpu::gpu1::dcomp_overlay_mode();
+            const bool ghost = mgpu::gpu1::dcomp_overlay_mode() || mgpu::xess::cfg_enabled();
             if (open) ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
             else
             {
@@ -1177,6 +1182,8 @@ namespace
             mgpu::diag::info(line);
         }
 
+        // R520 disabled: NR poll/submit must stay on the present thread because
+        // stream_state is shared with arm/resize/present.
         for (;;)
         {
             if (have_chain)
@@ -1341,7 +1348,7 @@ namespace
                     }
                 }
 
-                sync_neural_input(hwnd, !mgpu::gpu1::dcomp_overlay_mode());
+                sync_neural_input(hwnd, !mgpu::gpu1::dcomp_overlay_mode() || mgpu::xess::cfg_enabled());
 
                 // The colour must animate: a static clear cannot
                 // distinguish "presenting" from "presented once and hung."
@@ -1622,6 +1629,7 @@ namespace
                     mgpu::diag::error_direct(fb);
                     (void)mgpu::gpu1::ui_ini_write_word("DcompOverlay", "0");
                 }
+                // R520 disabled: stream_poll stays inline on the present thread.
                 mgpu::gpu1::stream_poll();
                 if (!mgpu::gpu1::stream_present_gate(4))
                     continue;
@@ -1648,7 +1656,7 @@ namespace
                 ++frame;
                 if (frame == 1)
                 {
-                    mgpu::diag::info("[MGPU][T5] first successful present (frame 1) - the "
+                                        mgpu::diag::info("[MGPU][T5] first successful present (frame 1) - the "
                                      "vsync-paced present loop is alive");
                     mgpu::strace::note_first_present();   // R313
                 }
@@ -1743,6 +1751,7 @@ namespace
             }
         }
 
+        
         // Requirement 5: ordered teardown, on this same thread and in this
         // order, before rearm(). Everything the thread owns is released
         // before it re-arms, so a replacement thread's RegisterClassExW
