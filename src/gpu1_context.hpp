@@ -675,6 +675,7 @@ void ui_nrs_set(int which, float v);
 void ui_set_passes(unsigned n);
 // [OURS] Run the network every 1, 2 or 4 consumed frames, independent of Passes.
 void ui_set_cadence(unsigned n);
+bool ui_every1_locked();                    // LockEvery1=1: every-1 full NR locked, no reuse cadence
 void ui_set_network(unsigned pass, int hint);   // R363: rebuild that pass live on the given network (0 default / 1 big / 2 small)
 void ui_set_resolution(unsigned pass, bool residual);   // R364: Residual (our residual on that pass) / Native (a full pass), live
 void ui_set_scale(unsigned pass, float scale);   // R370: per-pass NRScale (0.05..1.0), live on N01950's path
