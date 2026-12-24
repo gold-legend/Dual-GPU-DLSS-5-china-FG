@@ -21069,8 +21069,15 @@ void ui_set_passes(unsigned n)
 // [OURS] Live neural cadence. Only the scheduler changes: NGX handles, temporal history,
 // NRScale and the pass count stay exactly as they were. Make the next eligible frame due so
 // switching cadence never waits for an old launch/land state to drain.
+bool ui_every1_locked()
+{
+    static const bool locked = ini_read_flag("LockEvery1");
+    return locked;
+}
+
 void ui_set_cadence(unsigned n)
 {
+    if (ui_every1_locked()) n = 1u;
     if (n != 2u && n != 3u && n != 4u && n != 5u) n = 1u;
     stream_state &s = str();
     unsigned was;
@@ -21982,6 +21989,8 @@ void stream_request()
     // The UI's "每2帧" mode switches live to uniform 2-reuse cadence3 via ui_set_cadence(3).
     s.nr_cadence = 1u;
     s.nr_cadence_cfg = 1u;
+    if (ui_every1_locked())
+        mgpu::diag::info("[MGPU][NRCADENCE] LockEvery1=1: every-1 full NR locked; NR reuse cadence is disabled.");
     s.nr_c3_consumed = ini_read_flag("Cadence3Consumed");
     if (ini_read_cadence() != 1u)
         mgpu::diag::info("[MGPU][NRCADENCE] startup default every-1 full NR; UI mode '每2帧' selects uniform 2-reuse cadence3.");
