@@ -1850,16 +1850,25 @@ void ApplySet(const OvSet &s)
         (void)mgpu::gpu1::ui_ini_write("FrameCap", s.fpsCap);
     }
     const float oldMaster = st.nrs_pscale[0] > 0.05f ? st.nrs_pscale[0] : st.nrs_scale;
-    if (s.nrsOn && std::fabs(oldMaster - s.nrs) > 1e-4f)
+    // R370b: persist an edit once, not every frame. The running NRS scale no
+    // longer changes live, so comparing against oldMaster would otherwise
+    // stay true forever and rewrite mgpu.ini (and re-stage ui_set_scale) on
+    // every panel frame after a drag.
+    static float lastMasterReq = -1.0f;
+    if (s.nrsOn && (lastMasterReq < 0.0f || std::fabs(s.nrs - lastMasterReq) > 1e-4f))
     {
-        // A real master, not the old ui_nrs_stage call hidden by per-pass overrides.
-        (void)mgpu::gpu1::ui_ini_write_float("NRScale", s.nrs);
-        for (unsigned i = 0; i < std::clamp(st.passes, 1u, 3u); ++i)
+        lastMasterReq = s.nrs;
+        if (std::fabs(oldMaster - s.nrs) > 1e-4f)
         {
-            char key[16];
-            snprintf(key, sizeof key, "NRScale%u", i + 1u);
-            (void)mgpu::gpu1::ui_ini_write_float(key, s.nrs);
-            mgpu::gpu1::ui_set_scale(i, s.nrs);
+            // A real master, not the old ui_nrs_stage call hidden by per-pass overrides.
+            (void)mgpu::gpu1::ui_ini_write_float("NRScale", s.nrs);
+            for (unsigned i = 0; i < std::clamp(st.passes, 1u, 3u); ++i)
+            {
+                char key[16];
+                snprintf(key, sizeof key, "NRScale%u", i + 1u);
+                (void)mgpu::gpu1::ui_ini_write_float(key, s.nrs);
+                mgpu::gpu1::ui_set_scale(i, s.nrs);
+            }
         }
     }
     const int wantMode = s.split ? 2 : 0;
