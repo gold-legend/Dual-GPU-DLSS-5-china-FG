@@ -1,4 +1,8 @@
 # MGPU Prism 2.5（NR杀手）| Dual-GPU DLSS 5 Neural Rendering
+## 重要声明：必须在 4K 环境测试
+
+**本项目的算法和画面参数只针对 4K 画面开发与验证，必须在 4K 环境测试。** 2K 及以下分辨率会出现闪烁、拖影，原因是作者只做了 4K、不玩 2K，2K 路径没有做。2K 及以下只能自行调参数，不保证效果。
+
 **关键词：** 双显卡、双卡、老显卡、双卡各自一遍 NR、神经渲染、副卡、DLSS NR、DLSS 5、光流复用、Prism、帧生成、ReShade。  
 **Keywords:** dual-GPU, dual GPU, multi-GPU, second GPU, old GPU, DLSS NR, DLSS 5, neural rendering, Prism, optical-flow reuse, frame generation, ReShade, RTX 30/40/50.
 
